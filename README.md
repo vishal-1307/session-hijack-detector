@@ -123,9 +123,9 @@ python attack_simulator.py
 
 ## Measured simulator run
 
-Ran on 3 December 2026. The burst scenario sends the scrape as concurrent requests, so a slow round trip cannot stretch the server-side gaps. These are the numbers the script printed.
+Ran on 3 December 2026. The burst opens five keep-alive connections and reuses them, so a slow link does not start sixteen TLS handshakes at once. A handshake timeout is retried once and then recorded as an error. The summary table is printed even when a request fails. These are the numbers the script printed.
 
-Local `http://127.0.0.1:5000`:
+Local `http://127.0.0.1:5000` (earlier run of the rate-window build):
 
 ```
 Scenario                Reqs  Min  Avg    Max  Outcome
@@ -139,7 +139,17 @@ After OTP rebind        1     9    9.0    9    ALLOW
 
 The priming request before the burst was ALLOW 5. Inside the concurrent wave, four requests stayed ALLOW at 31–32, and the fifth scored 100 REVOKE. Later calls were HTTP 403 with no new score because the session was already dead. The burst average counts only responses that still carried a score. Normal browsing stayed at 5, 6 and 6.
 
-Live `https://session-hijack-detector-two.vercel.app` with the concurrent simulator:
+Three consecutive runs of this simulator against `https://session-hijack-detector-two.vercel.app`. Every run printed the summary and exited 0. The burst reached REVOKE 100 on the first wave each time.
+
+```
+Run  Legit avg  Mild  Stolen  Burst min  Burst avg  Burst max  Rebind
+---  ---------  ----  ------  ---------  ---------  ---------  ------
+1    5.3        47    100     31         60.8       100        8
+2    5.3        48    100     31         56.0       100        8
+3    5.7        48    100     31         46.7       100        8
+```
+
+Run 3 in full:
 
 ```
 Scenario                Reqs  Min  Avg    Max  Outcome
@@ -147,11 +157,11 @@ Scenario                Reqs  Min  Avg    Max  Outcome
 Legit login + browsing  3     5    5.7    6    ALLOW
 Mild UA change          1     48   48.0   48   STEP_UP
 Stolen JWT replay       1     100  100.0  100  REVOKE
-Burst scraping          16    9    46.9   100  REVOKE
+Burst scraping          16    31   46.7   100  REVOKE
 After OTP rebind        1     8    8.0    8    ALLOW
 ```
 
-A separate slow-link probe against the final production deploy, one request every 1.1 seconds, stayed ALLOW for the first five (scores 5, 6, 8, 10, 10), stepped up at six and seven (both 53, `elevated_rate`), and revoked at eight (91, `request_rate`). That is the case a 1 second round trip was missing.
+Legitimate scores on that run were 5, 6 and 6. The burst priming request was ALLOW 5. Request 9 of the wave scored 100 with `request_rate`. A separate probe that waits 1.1 seconds between requests, against the same URL, stayed ALLOW for the first five (5, 6, 8, 10, 10), stepped up at six and seven (both 53), and revoked at eight (91, `request_rate`).
 
 ## Live demo
 

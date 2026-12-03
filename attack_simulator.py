@@ -5,19 +5,24 @@ Usage:
     python attack_simulator.py --url http://127.0.0.1:5000
     set TARGET_URL=https://your-app.vercel.app
     python attack_simulator.py
+
+The burst uses a handful of keep-alive connections. One handshake timeout
+is retried once and then recorded. The summary table is printed either way.
 """
 
 from __future__ import annotations
 
 import argparse
 import hashlib
+import http.client
 import json
 import os
+import socket
+import ssl
 import sys
 import time
-import urllib.error
-import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from urllib.parse import urlparse
 
 DEFAULT_URL = "http://127.0.0.1:5000"
 UA_OK = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 SentinelDemo/1.0"
@@ -27,63 +32,120 @@ IP_OK = "10.4.12.18"
 IP_STOLEN = "198.51.100.77"
 FP_OK = hashlib.sha256(b"sentinel-demo-browser-a").hexdigest()
 FP_STOLEN = hashlib.sha256(b"stolen-device-replay").hexdigest()
+BURST_WORKERS = 5
+BURST_REQUESTS = 16
+REQUEST_TIMEOUT = 20
+
+_RETRYABLE = (
+    TimeoutError,
+    socket.timeout,
+    ssl.SSLError,
+    ConnectionError,
+    http.client.RemoteDisconnected,
+    http.client.BadStatusLine,
+    http.client.CannotSendRequest,
+    http.client.ResponseNotReady,
+)
 
 
-class TargetDown(RuntimeError):
-    pass
+class Client:
+    """One keep-alive connection. Safe for a single thread."""
+
+    def __init__(self, base: str, timeout: float = REQUEST_TIMEOUT):
+        parsed = urlparse(base)
+        if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+            raise ValueError(f"Need an http(s) URL, got {base}")
+        self.scheme = parsed.scheme
+        self.host = parsed.hostname
+        self.port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        self.prefix = parsed.path.rstrip("/")
+        self.timeout = timeout
+        self.conn: http.client.HTTPConnection | None = None
+
+    def close(self) -> None:
+        if self.conn is not None:
+            try:
+                self.conn.close()
+            except Exception:
+                pass
+            self.conn = None
+
+    def _open(self) -> http.client.HTTPConnection:
+        if self.conn is None:
+            if self.scheme == "https":
+                self.conn = http.client.HTTPSConnection(self.host, self.port, timeout=self.timeout)
+            else:
+                self.conn = http.client.HTTPConnection(self.host, self.port, timeout=self.timeout)
+        return self.conn
+
+    def call(self, method: str, path: str, *, token=None, ua=None, ip=None, fp=None, body=None):
+        headers = {"Accept": "application/json", "X-Requested-With": "fetch"}
+        data = None
+        if body is not None:
+            data = json.dumps(body).encode()
+            headers["Content-Type"] = "application/json"
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        if ua:
+            headers["User-Agent"] = ua
+        if ip:
+            headers["X-Forwarded-For"] = ip
+            # Vercel replaces X-Forwarded-For with the TCP client. This header is
+            # the address the demo is allowed to move on purpose.
+            headers["X-Simulated-IP"] = ip
+        if fp:
+            headers["X-Device-Fingerprint"] = fp
+        target = self.prefix + path
+        last_error = None
+        for attempt in range(2):
+            started = time.perf_counter()
+            try:
+                conn = self._open()
+                conn.request(method, target, body=data, headers=headers)
+                response = conn.getresponse()
+                raw = response.read()
+                elapsed = (time.perf_counter() - started) * 1000
+                try:
+                    payload = json.loads(raw.decode() or "{}")
+                except json.JSONDecodeError:
+                    payload = {"ok": False, "error": "bad_json", "reasons": []}
+                if not isinstance(payload, dict):
+                    payload = {"ok": False, "error": "bad_json", "reasons": []}
+                return response.status, payload, elapsed
+            except _RETRYABLE as exc:
+                elapsed = (time.perf_counter() - started) * 1000
+                self.close()
+                last_error = exc
+                # One fresh handshake. A stale keep-alive socket uses the same retry.
+                if attempt == 0:
+                    continue
+                return _error_result(exc, elapsed)
+            except Exception as exc:
+                elapsed = (time.perf_counter() - started) * 1000
+                self.close()
+                return _error_result(exc, elapsed)
+        return _error_result(last_error, 0.0)
 
 
-def request(base: str, method: str, path: str, *, token=None, ua=None, ip=None, fp=None, body=None):
-    headers = {"Accept": "application/json", "X-Requested-With": "fetch"}
-    data = None
-    if body is not None:
-        data = json.dumps(body).encode()
-        headers["Content-Type"] = "application/json"
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
-    if ua:
-        headers["User-Agent"] = ua
-    if ip:
-        headers["X-Forwarded-For"] = ip
-        # Vercel replaces X-Forwarded-For with the TCP client. This header is
-        # the address the demo is allowed to move on purpose.
-        headers["X-Simulated-IP"] = ip
-    if fp:
-        headers["X-Device-Fingerprint"] = fp
-    req = urllib.request.Request(base.rstrip("/") + path, data=data, headers=headers, method=method)
-    started = time.perf_counter()
-    try:
-        with urllib.request.urlopen(req, timeout=30) as response:
-            raw = response.read()
-            status = response.status
-    except urllib.error.HTTPError as exc:
-        raw = exc.read()
-        status = exc.code
-    except urllib.error.URLError as exc:
-        raise TargetDown(str(exc.reason)) from exc
-    elapsed = (time.perf_counter() - started) * 1000
-    payload = json.loads(raw.decode() or "{}")
-    return status, payload, elapsed
-
-
-def login(base, ua, ip, fp, username, password):
-    status, payload, elapsed = request(
-        base,
-        "POST",
-        "/api/login",
-        ua=ua,
-        ip=ip,
-        fp=fp,
-        body={"username": username, "password": password, "fingerprint": fp},
+def _error_result(exc, elapsed: float):
+    message = str(getattr(exc, "reason", None) or exc or "connection error")
+    return (
+        0,
+        {
+            "ok": False,
+            "error": "connection_error",
+            "message": message,
+            "reasons": [],
+        },
+        elapsed,
     )
-    return status, payload, elapsed
-
-
-def dashboard(base, token, ua, ip, fp):
-    return request(base, "GET", "/api/dashboard", token=token, ua=ua, ip=ip, fp=fp)
 
 
 def line(label, status, payload, elapsed):
+    if status == 0:
+        message = payload.get("message") or payload.get("error") or "connection error"
+        print(f"  {label:<28} ERROR   {elapsed:7.1f} ms  {message}")
+        return
     score = payload.get("risk_score")
     decision = payload.get("decision") or payload.get("error") or ("OK" if payload.get("ok") else "?")
     reasons = ",".join(payload.get("reasons") or [])
@@ -144,8 +206,10 @@ def print_table(rows):
     for item in data:
         for index, value in enumerate(item):
             widths[index] = max(widths[index], len(value))
+
     def fmt(values):
         return "  ".join(value.ljust(widths[index]) for index, value in enumerate(values))
+
     print()
     print(fmt(headers))
     print(fmt(tuple("-" * width for width in widths)))
@@ -154,131 +218,221 @@ def print_table(rows):
     print()
 
 
-def expect(condition, message):
-    if not condition:
-        raise AssertionError(message)
+def burst_wave(base: str, token: str, count: int, workers: int = BURST_WORKERS):
+    """Send ``count`` dashboard reads over ``workers`` reused connections.
+
+    A handshake timeout or dropped socket is retried once inside the client.
+    Anything still failing is an error row, not an exception.
+    """
+    chunks: list[list[int]] = [[] for _ in range(workers)]
+    for index in range(count):
+        chunks[index % workers].append(index)
+
+    def run_chunk(indexes: list[int]):
+        client = Client(base)
+        out = []
+        try:
+            for index in indexes:
+                call = client.call(
+                    "GET",
+                    "/api/dashboard",
+                    token=token,
+                    ua=UA_OK,
+                    ip=IP_OK,
+                    fp=FP_OK,
+                )
+                out.append((index, call))
+        except Exception as exc:
+            done = {index for index, _ in out}
+            for index in indexes:
+                if index not in done:
+                    out.append((index, _error_result(exc, 0.0)))
+        finally:
+            client.close()
+        return out
+
+    results: list[tuple | None] = [None] * count
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [pool.submit(run_chunk, chunk) for chunk in chunks if chunk]
+        for future in as_completed(futures):
+            try:
+                pairs = future.result()
+            except Exception as exc:
+                pairs = []
+                # The worker itself died. Fill happens below for missing indexes.
+                sys.stderr.write(f"  burst worker failed: {exc}\n")
+            for index, call in pairs:
+                results[index] = call
+    calls = []
+    for index, call in enumerate(results):
+        if call is None:
+            call = _error_result(RuntimeError("worker produced no result"), 0.0)
+        calls.append(call)
+    return calls
 
 
 def run(base, username, password, pause):
     print(f"Target {base}")
+    client = Client(base)
+    failures: list[str] = []
+    partial: dict[str, list] = {}
+
+    def check(condition, message) -> bool:
+        if not condition:
+            failures.append(message)
+            return False
+        return True
+
     try:
-        status, health, _ = request(base, "GET", "/api/health")
-    except TargetDown as exc:
-        print(f"Cannot reach {base}: {exc}")
-        print("Start the app with: python app.py")
-        return 2
-    if status != 200 or not health.get("ok"):
-        print(f"Health check failed: HTTP {status} {health}")
-        return 2
-    print(f"Health ok · database {health.get('database')} · users {health.get('users')}")
+        status, health, _ = client.call("GET", "/api/health")
+        if status == 0:
+            print(f"Cannot reach {base}: {health.get('message') or health.get('error')}")
+            print("Start the app with: python app.py")
+            return 2
+        if status != 200 or not health.get("ok"):
+            print(f"Health check failed: HTTP {status} {health}")
+            return 2
+        print(f"Health ok · database {health.get('database')} · users {health.get('users')}")
 
-    print("\n[1] Legitimate login and normal browsing")
-    status, payload, elapsed = login(base, UA_OK, IP_OK, FP_OK, username, password)
-    line("login", status, payload, elapsed)
-    expect(status == 200 and payload.get("token"), "legitimate login failed")
-    token = payload["token"]
-    legit = []
-    for index in range(1, 4):
+        print("\n[1] Legitimate login and normal browsing")
+        status, payload, elapsed = client.call(
+            "POST",
+            "/api/login",
+            ua=UA_OK,
+            ip=IP_OK,
+            fp=FP_OK,
+            body={"username": username, "password": password, "fingerprint": FP_OK},
+        )
+        line("login", status, payload, elapsed)
+        token = payload.get("token") if status == 200 else None
+        if not check(status == 200 and token, "legitimate login failed"):
+            return 1
+        legit = []
+        for index in range(1, 4):
+            time.sleep(pause)
+            call = client.call("GET", "/api/dashboard", token=token, ua=UA_OK, ip=IP_OK, fp=FP_OK)
+            legit.append(call)
+            line(f"browse #{index}", *call)
+            check(call[1].get("decision") == "ALLOW", f"browse #{index} was not ALLOW")
+            check(call[0] != 0 and (call[1].get("risk_score") or 0) <= 39, f"browse #{index} score left the allow band")
+        partial["Legit login + browsing"] = legit
+
+        print("\n[2] Mild context change (User-Agent only)")
         time.sleep(pause)
-        call = dashboard(base, token, UA_OK, IP_OK, FP_OK)
-        legit.append(call)
-        line(f"browse #{index}", *call)
-        expect(call[1].get("decision") == "ALLOW", f"browse #{index} was not ALLOW")
-        expect(call[1].get("risk_score") <= 39, f"browse #{index} score left the allow band")
+        mild = client.call("GET", "/api/dashboard", token=token, ua=UA_MILD, ip=IP_OK, fp=FP_OK)
+        line("changed user-agent", *mild)
+        check(mild[1].get("decision") == "STEP_UP", "mild change was not STEP-UP")
+        score = mild[1].get("risk_score")
+        check(score is not None and 40 <= score <= 74, "mild score outside 40-74")
+        check("ua_changed" in (mild[1].get("reasons") or []), "mild change did not flag the User-Agent")
+        partial["Mild UA change"] = [mild]
+        otp = mild[1].get("demo_otp")
 
-    print("\n[2] Mild context change (User-Agent only)")
-    time.sleep(pause)
-    mild = dashboard(base, token, UA_MILD, IP_OK, FP_OK)
-    line("changed user-agent", *mild)
-    expect(mild[1].get("decision") == "STEP_UP", "mild change was not STEP-UP")
-    expect(40 <= mild[1].get("risk_score", -1) <= 74, "mild score outside 40-74")
-    expect("ua_changed" in (mild[1].get("reasons") or []), "mild change did not flag the User-Agent")
-    otp = mild[1].get("demo_otp")
+        print("\n[3] Stolen JWT (different IP, User-Agent, and fingerprint)")
+        time.sleep(pause)
+        stolen = client.call("GET", "/api/dashboard", token=token, ua=UA_STOLEN, ip=IP_STOLEN, fp=FP_STOLEN)
+        line("replay from other context", *stolen)
+        check(stolen[0] == 403, "stolen replay was not HTTP 403")
+        check(stolen[1].get("decision") == "REVOKE", "stolen replay was not REVOKE")
+        check((stolen[1].get("risk_score") or 0) >= 75, "stolen replay score below 75")
+        for reason in ("ip_changed", "ua_changed", "fingerprint_changed"):
+            check(reason in (stolen[1].get("reasons") or []), f"stolen replay missing {reason}")
+        partial["Stolen JWT replay"] = [stolen]
 
-    print("\n[3] Stolen JWT (different IP, User-Agent, and fingerprint)")
-    time.sleep(pause)
-    stolen = dashboard(base, token, UA_STOLEN, IP_STOLEN, FP_STOLEN)
-    line("replay from other context", *stolen)
-    expect(stolen[0] == 403, "stolen replay was not HTTP 403")
-    expect(stolen[1].get("decision") == "REVOKE", "stolen replay was not REVOKE")
-    expect(stolen[1].get("risk_score", 0) >= 75, "stolen replay score below 75")
-    for reason in ("ip_changed", "ua_changed", "fingerprint_changed"):
-        expect(reason in (stolen[1].get("reasons") or []), f"stolen replay missing {reason}")
+        print(f"\n[4] Burst scraping ({BURST_WORKERS} keep-alive connections)")
+        status, payload, elapsed = client.call(
+            "POST",
+            "/api/login",
+            ua=UA_OK,
+            ip=IP_OK,
+            fp=FP_OK,
+            body={"username": username, "password": password, "fingerprint": FP_OK},
+        )
+        line("fresh login", status, payload, elapsed)
+        burst_token = payload.get("token") if status == 200 else None
+        if not check(status == 200 and burst_token, "burst login failed"):
+            return 1
+        prime = client.call("GET", "/api/dashboard", token=burst_token, ua=UA_OK, ip=IP_OK, fp=FP_OK)
+        line("priming browse", *prime)
+        check(prime[1].get("decision") == "ALLOW", "first scored request was penalised")
+        check(prime[0] != 0 and (prime[1].get("risk_score") or 99) <= 39, "first scored request was not low risk")
 
-    print("\n[4] Burst scraping (concurrent requests, same context)")
-    status, payload, elapsed = login(base, UA_OK, IP_OK, FP_OK, username, password)
-    line("fresh login", status, payload, elapsed)
-    expect(status == 200 and payload.get("token"), "burst login failed")
-    burst_token = payload["token"]
-    prime = dashboard(base, burst_token, UA_OK, IP_OK, FP_OK)
-    line("priming browse", *prime)
-    expect(prime[1].get("decision") == "ALLOW", "first scored request was penalised")
-    expect(prime[1].get("risk_score") <= 39, "first scored request was not low risk")
-
-    def wave(count: int):
-        calls = []
-        with ThreadPoolExecutor(max_workers=count) as pool:
-            futures = [
-                pool.submit(dashboard, base, burst_token, UA_OK, IP_OK, FP_OK)
-                for _ in range(count)
-            ]
-            for future in as_completed(futures):
-                calls.append(future.result())
-        return calls
-
-    burst = wave(16)
-    for index, call in enumerate(burst, start=1):
-        line(f"burst #{index}", *call)
-    if not any(call[1].get("decision") == "REVOKE" for call in burst):
-        # A second wave still counts: the rate window is shared across instances.
-        follow = wave(12)
-        for index, call in enumerate(follow, start=len(burst) + 1):
+        burst = burst_wave(base, burst_token, BURST_REQUESTS)
+        for index, call in enumerate(burst, start=1):
             line(f"burst #{index}", *call)
-        burst.extend(follow)
-    expect(any(call[1].get("decision") == "REVOKE" for call in burst), "burst never reached REVOKE")
-    expect(max(call[1].get("risk_score") or 0 for call in burst) >= 75, "burst max score below 75")
+        if not any(call[1].get("decision") == "REVOKE" for call in burst):
+            follow = burst_wave(base, burst_token, 12)
+            for index, call in enumerate(follow, start=len(burst) + 1):
+                line(f"burst #{index}", *call)
+            burst.extend(follow)
+        partial["Burst scraping"] = burst
+        scored = [call[1].get("risk_score") for call in burst if call[1].get("risk_score") is not None]
+        check(any(call[1].get("decision") == "REVOKE" for call in burst), "burst never reached REVOKE")
+        check(bool(scored) and max(scored) >= 75, "burst max score below 75")
 
-    print("\n[5] Step-up OTP rebinds the new context")
-    status, payload, elapsed = login(base, UA_OK, IP_OK, FP_OK, username, password)
-    line("login", status, payload, elapsed)
-    rebound_token = payload["token"]
-    time.sleep(pause)
-    primed = dashboard(base, rebound_token, UA_OK, IP_OK, FP_OK)
-    line("priming browse", *primed)
-    time.sleep(pause)
-    challenge = dashboard(base, rebound_token, UA_MILD, IP_OK, FP_OK)
-    line("mild drift", *challenge)
-    code = challenge[1].get("demo_otp") or otp
-    expect(code, "demo OTP was not returned; set DEMO_EXPOSE_OTP=1")
-    status, verified, elapsed = request(
-        base,
-        "POST",
-        "/api/step-up/verify",
-        token=rebound_token,
-        ua=UA_MILD,
-        ip=IP_OK,
-        fp=FP_OK,
-        body={"otp": code},
-    )
-    line("submit otp", status, verified, elapsed)
-    expect(status == 200 and verified.get("ok"), "OTP verification failed")
-    time.sleep(pause)
-    rebound = dashboard(base, rebound_token, UA_MILD, IP_OK, FP_OK)
-    line("browse after rebind", *rebound)
-    expect(rebound[1].get("decision") == "ALLOW", "rebound context was not allowed")
-    expect(rebound[1].get("risk_score") <= 39, "rebound score left the allow band")
-
-    rows = [
-        scenario_row("Legit login + browsing", legit),
-        scenario_row("Mild UA change", [mild]),
-        scenario_row("Stolen JWT replay", [stolen]),
-        scenario_row("Burst scraping", burst),
-        scenario_row("After OTP rebind", [rebound]),
-    ]
-    print("\nMeasured summary")
-    print_table(rows)
-    print("All scenario checks passed.")
-    return 0
+        print("\n[5] Step-up OTP rebinds the new context")
+        status, payload, elapsed = client.call(
+            "POST",
+            "/api/login",
+            ua=UA_OK,
+            ip=IP_OK,
+            fp=FP_OK,
+            body={"username": username, "password": password, "fingerprint": FP_OK},
+        )
+        line("login", status, payload, elapsed)
+        rebound_token = payload.get("token") if status == 200 else None
+        if check(status == 200 and rebound_token, "rebind login failed"):
+            time.sleep(pause)
+            primed = client.call("GET", "/api/dashboard", token=rebound_token, ua=UA_OK, ip=IP_OK, fp=FP_OK)
+            line("priming browse", *primed)
+            time.sleep(pause)
+            challenge = client.call("GET", "/api/dashboard", token=rebound_token, ua=UA_MILD, ip=IP_OK, fp=FP_OK)
+            line("mild drift", *challenge)
+            code = challenge[1].get("demo_otp") or otp
+            check(bool(code), "demo OTP was not returned; set DEMO_EXPOSE_OTP=1")
+            if code:
+                status, verified, elapsed = client.call(
+                    "POST",
+                    "/api/step-up/verify",
+                    token=rebound_token,
+                    ua=UA_MILD,
+                    ip=IP_OK,
+                    fp=FP_OK,
+                    body={"otp": code},
+                )
+                line("submit otp", status, verified, elapsed)
+                check(status == 200 and verified.get("ok"), "OTP verification failed")
+                time.sleep(pause)
+                rebound = client.call("GET", "/api/dashboard", token=rebound_token, ua=UA_MILD, ip=IP_OK, fp=FP_OK)
+                line("browse after rebind", *rebound)
+                partial["After OTP rebind"] = [rebound]
+                check(rebound[1].get("decision") == "ALLOW", "rebound context was not allowed")
+                check(
+                    rebound[0] != 0 and (rebound[1].get("risk_score") or 99) <= 39,
+                    "rebound score left the allow band",
+                )
+    except Exception as exc:
+        failures.append(f"{type(exc).__name__}: {exc}")
+    finally:
+        client.close()
+        order = (
+            "Legit login + browsing",
+            "Mild UA change",
+            "Stolen JWT replay",
+            "Burst scraping",
+            "After OTP rebind",
+        )
+        rows = [scenario_row(name, partial[name]) for name in order if partial.get(name)]
+        if rows:
+            print("\nMeasured summary")
+            print_table(rows)
+        if failures:
+            print("CHECK FAILED:")
+            for message in failures:
+                print(f"  {message}")
+        elif rows:
+            print("All scenario checks passed.")
+    return 1 if failures else 0
 
 
 def parse_args(argv):
@@ -297,8 +451,8 @@ def main(argv=None):
     args = parse_args(argv if argv is not None else sys.argv[1:])
     try:
         return run(args.url, args.username, args.password, args.pause)
-    except AssertionError as exc:
-        print(f"\nCHECK FAILED: {exc}")
+    except Exception as exc:
+        print(f"\nCHECK FAILED: {type(exc).__name__}: {exc}")
         return 1
 
 
