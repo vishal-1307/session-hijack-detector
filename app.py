@@ -1,0 +1,788 @@
+"""Context-aware adaptive authentication and session-hijack detector.
+
+Vercel loads the Flask instance named ``app`` from this file.
+Local viva: ``python app.py`` (listens on 0.0.0.0:$PORT, default 5000).
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import secrets
+import threading
+from datetime import datetime, timedelta, timezone
+
+import jwt
+from flask import (
+    Flask,
+    g,
+    jsonify,
+    redirect,
+    render_template,
+    request,
+    send_from_directory,
+)
+from werkzeug.exceptions import HTTPException
+from werkzeug.security import check_password_hash, generate_password_hash
+
+import config
+import database
+import risk_engine
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+log = logging.getLogger("aegis")
+
+app = Flask(
+    __name__,
+    template_folder=os.path.join(config.ROOT, "templates"),
+    static_folder=os.path.join(config.ROOT, "public", "static"),
+    static_url_path="/static",
+)
+app.config["SECRET_KEY"] = config.JWT_SECRET
+app.config["JSON_SORT_KEYS"] = False
+
+PUBLIC_PATHS = {"/", "/api/login", "/api/health", "/api/model", "/favicon.svg", "/favicon.ico"}
+UNSCORED_PATHS = {"/step-up", "/api/step-up/verify", "/api/logout"}
+_ready = False
+_ready_lock = threading.Lock()
+_score_lock = threading.Lock()
+_login_failures: dict[str, list[datetime]] = {}
+_DUMMY_HASH = generate_password_hash("not-a-real-password")
+
+
+def ensure_ready() -> None:
+    global _ready
+    if _ready:
+        return
+    with _ready_lock:
+        if _ready:
+            return
+        database.init_db()
+        database.seed_users(generate_password_hash)
+        risk_engine.load()
+        where = "postgres" if database.using_postgres() else database.sqlite_file()
+        log.info("Ready. database=%s users=%s", where, database.user_count())
+        _ready = True
+
+
+def now_utc() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def normalize_ua(value: str | None) -> str:
+    return (value or "").strip()[:512]
+
+
+def normalize_fp(value: str | None) -> str:
+    return (value or "").strip().lower()[:128]
+
+
+def client_ip() -> str:
+    forwarded = request.headers.get("X-Forwarded-For", "")
+    if forwarded:
+        hop = forwarded.split(",")[0].strip()
+        if hop:
+            return hop[:64]
+    real = request.headers.get("X-Real-IP", "").strip()
+    if real:
+        return real[:64]
+    return (request.remote_addr or "0.0.0.0")[:64]
+
+
+def request_payload() -> dict:
+    """JSON from fetch, including a body sent without the JSON content type."""
+    if request.is_json:
+        data = request.get_json(silent=True)
+        if isinstance(data, dict):
+            return data
+    raw = request.get_data(cache=True, as_text=True) or ""
+    stripped = raw.lstrip()
+    if stripped.startswith("{"):
+        try:
+            data = json.loads(stripped)
+        except json.JSONDecodeError:
+            data = None
+        if isinstance(data, dict):
+            return data
+    if request.form:
+        return request.form
+    return {}
+
+
+def request_fingerprint() -> str:
+    header = normalize_fp(request.headers.get("X-Device-Fingerprint"))
+    if header:
+        return header
+    body_fp = normalize_fp(request_payload().get("fingerprint"))
+    if body_fp:
+        return body_fp
+    return normalize_fp(request.cookies.get("device_fp"))
+
+
+def wants_json() -> bool:
+    if request.headers.get("X-Requested-With", "").lower() == "fetch":
+        return True
+    accept = request.headers.get("Accept", "")
+    if "application/json" in accept and "text/html" not in accept:
+        return True
+    if request.path.startswith("/api/") and "text/html" not in accept:
+        return True
+    return False
+
+
+def read_token() -> str:
+    auth = request.headers.get("Authorization", "")
+    if auth.lower().startswith("bearer "):
+        return auth[7:].strip()
+    return request.cookies.get("access_token", "")
+
+
+def resolve_auth() -> dict | None:
+    token = read_token()
+    if not token:
+        return None
+    try:
+        payload = jwt.decode(token, config.JWT_SECRET, algorithms=["HS256"])
+    except jwt.PyJWTError:
+        return None
+    session = database.get_session_by_jti(payload.get("jti", ""))
+    if not session or session["username"] != payload.get("sub"):
+        return None
+    return {"session": session, "payload": payload}
+
+
+def issue_token(session: dict) -> str:
+    issued = now_utc()
+    payload = {
+        "sub": session["username"],
+        "uid": session["user_id"],
+        "role": session["role"],
+        "jti": session["jti"],
+        "iss": "aegis-ca",
+        "iat": int(issued.timestamp()),
+        "exp": int((issued + timedelta(hours=config.JWT_HOURS)).timestamp()),
+    }
+    token = jwt.encode(payload, config.JWT_SECRET, algorithm="HS256")
+    if isinstance(token, bytes):
+        return token.decode()
+    return token
+
+
+def cookie_secure() -> bool:
+    return bool(request.is_secure or config.on_vercel())
+
+
+def set_auth_cookies(response, token: str, fingerprint: str):
+    response.set_cookie(
+        "access_token",
+        token,
+        httponly=True,
+        samesite="Lax",
+        secure=cookie_secure(),
+        max_age=config.JWT_HOURS * 3600,
+        path="/",
+    )
+    if fingerprint:
+        response.set_cookie(
+            "device_fp",
+            fingerprint,
+            httponly=False,
+            samesite="Lax",
+            secure=cookie_secure(),
+            max_age=30 * 24 * 3600,
+            path="/",
+        )
+    return response
+
+
+def clear_auth_cookie(response):
+    response.delete_cookie("access_token", path="/")
+    return response
+
+
+def home_for(role: str) -> str:
+    return "/admin" if role == "admin" else "/dashboard"
+
+
+def safe_next(value: str | None, role: str) -> str:
+    target = (value or "").strip()
+    if not target.startswith("/") or target.startswith("//") or target.startswith("/api/"):
+        return home_for(role)
+    if target.startswith("/admin") and role != "admin":
+        return home_for(role)
+    return target
+
+
+def json_error(status: int, **body):
+    payload = {"ok": False, **body}
+    return jsonify(payload), status
+
+
+def _unauthenticated():
+    if wants_json() or request.path.startswith("/api/"):
+        return json_error(401, error="auth_required", message="Sign in required")
+    nxt = request.path if request.path.startswith("/") else "/dashboard"
+    return redirect(f"/?next={nxt}")
+
+
+def _forbidden_role():
+    if wants_json() or request.path.startswith("/api/"):
+        return json_error(403, error="forbidden", message="Admin role required")
+    return render_template("forbidden.html"), 403
+
+
+def _revoked_response(result: risk_engine.ScoreResult | None = None, *, already: bool = False):
+    body = {
+        "ok": False,
+        "decision": "REVOKE",
+        "message": "Session revoked" if already else "Session revoked: hijack risk is too high",
+    }
+    if already:
+        body["error"] = "session_revoked"
+    if result is not None:
+        body.update(result.as_dict())
+    if wants_json() or request.path.startswith("/api/"):
+        return jsonify(body), 403
+    return (
+        render_template(
+            "revoked.html",
+            result=result,
+            already=already,
+            reason_text=risk_engine.REASON_TEXT,
+        ),
+        403,
+    )
+
+
+def _stepup_response(result: risk_engine.ScoreResult, otp: str):
+    if config.DEMO_EXPOSE_OTP:
+        log.warning("DEMO OTP for %s (session %s): %s", g.session["username"], g.session["id"], otp)
+    body = {
+        "ok": False,
+        "message": "Step-up verification required",
+        **result.as_dict(),
+    }
+    if config.DEMO_EXPOSE_OTP:
+        body["demo_otp"] = otp
+    if wants_json() or request.path.startswith("/api/"):
+        return jsonify(body), 401
+    return redirect("/step-up")
+
+
+def _login_blocked(ip: str) -> bool:
+    window = now_utc() - timedelta(minutes=5)
+    attempts = [stamp for stamp in _login_failures.get(ip, []) if stamp >= window]
+    _login_failures[ip] = attempts
+    return len(attempts) >= 8
+
+
+def _note_login_failure(ip: str) -> None:
+    _login_failures.setdefault(ip, []).append(now_utc())
+
+
+def _clear_login_failures(ip: str) -> None:
+    _login_failures.pop(ip, None)
+
+
+def _parse_iso(value: str) -> datetime:
+    parsed = datetime.fromisoformat(value)
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
+def assess_session(session: dict) -> risk_engine.ScoreResult:
+    ip = client_ip()
+    ua = normalize_ua(request.headers.get("User-Agent"))
+    fp = request_fingerprint()
+    is_first = int(session["request_count"] or 0) == 0
+    gap = None
+    burst_run = 0
+    if not is_first and session.get("last_seen"):
+        gap = max(0.0, (now_utc() - _parse_iso(session["last_seen"])).total_seconds())
+        if gap < risk_engine.FAST_GAP_SECONDS:
+            burst_run = int(session.get("burst_run") or 0) + 1
+        else:
+            burst_run = 0
+
+    baseline_fp = session.get("baseline_fp") or ""
+    lazy_bind = False
+    if fp and not baseline_fp:
+        fp_match: bool | None = True
+        lazy_bind = True
+        baseline_fp = fp
+    elif not fp:
+        fp_match = None
+    else:
+        fp_match = fp == baseline_fp
+
+    since = (now_utc() - timedelta(seconds=10)).isoformat()
+    recent = database.recent_telemetry_count(session["id"], since) + 1
+    result = risk_engine.score_request(
+        ip_match=ip == (session.get("baseline_ip") or ""),
+        ua_match=ua == (session.get("baseline_ua") or ""),
+        fp_match=fp_match,
+        gap_seconds=gap,
+        burst_run=burst_run,
+        recent_count=recent,
+        is_first=is_first,
+    )
+
+    decision = result.decision
+    revoked = 1 if decision == "REVOKE" or session.get("revoked") else 0
+    pending = 1 if decision == "STEP_UP" else 0
+    otp_code = session.get("otp_code")
+    otp_expires = session.get("otp_expires")
+    otp_attempts = int(session.get("otp_attempts") or 0)
+    if decision == "STEP_UP":
+        otp_code = f"{secrets.randbelow(900000) + 100000}"
+        otp_expires = (now_utc() + timedelta(minutes=5)).isoformat()
+        otp_attempts = 0
+    elif decision == "ALLOW":
+        otp_code = None
+        otp_expires = None
+        otp_attempts = 0
+
+    seen_at = now_utc().isoformat()
+    database.apply_score(
+        session_id=session["id"],
+        seen_at=seen_at,
+        ip=ip,
+        ua=ua,
+        fp=fp,
+        fp_match=None if result.fp_match is None else int(bool(result.fp_match)),
+        gap_ms=result.gap_ms,
+        risk_score=result.score,
+        base_score=round(result.base, 2),
+        decision=decision,
+        reasons=",".join(result.reasons),
+        burst_run=result.burst_run,
+        request_count=int(session["request_count"] or 0) + 1,
+        revoked=revoked,
+        revoke_reason=",".join(result.reasons) if decision == "REVOKE" else session.get("revoke_reason"),
+        pending_step_up=pending,
+        otp_code=otp_code,
+        otp_expires=otp_expires,
+        otp_attempts=otp_attempts,
+        baseline_fp=baseline_fp if lazy_bind or baseline_fp else (session.get("baseline_fp") or ""),
+    )
+    if lazy_bind:
+        session["baseline_fp"] = baseline_fp
+    g.seen_fp = fp
+    g.fresh_otp = otp_code if decision == "STEP_UP" else None
+    return result
+
+
+@app.before_request
+def gate():
+    ensure_ready()
+    if request.path.startswith("/static") or request.method == "OPTIONS":
+        return None
+    if request.path in PUBLIC_PATHS:
+        return None
+
+    auth = resolve_auth()
+    if auth is None:
+        return _unauthenticated()
+    g.user = auth["session"]
+    g.session = auth["session"]
+
+    if request.path.startswith("/admin") or request.path.startswith("/api/admin"):
+        if g.user["role"] != "admin":
+            return _forbidden_role()
+
+    if request.path in UNSCORED_PATHS:
+        return None
+
+    if int(g.session.get("revoked") or 0) == 1:
+        database.log_revoked_attempt(
+            g.session,
+            ip=client_ip(),
+            ua=normalize_ua(request.headers.get("User-Agent")),
+            fp=request_fingerprint(),
+        )
+        return _revoked_response(already=True)
+
+    with _score_lock:
+        # Reload so two overlapping requests see the latest burst counter.
+        current = database.get_session_by_id(g.session["id"])
+        if current is None:
+            return _unauthenticated()
+        g.session = current
+        g.user = current
+        if int(current.get("revoked") or 0) == 1:
+            return _revoked_response(already=True)
+        result = assess_session(current)
+    g.risk = result
+    if result.decision == "REVOKE":
+        return _revoked_response(result)
+    if result.decision == "STEP_UP":
+        return _stepup_response(result, g.fresh_otp or "")
+    return None
+
+
+@app.after_request
+def security_headers(response):
+    if request.path.startswith("/static"):
+        response.headers["Cache-Control"] = "no-cache"
+    else:
+        response.headers["Cache-Control"] = "no-store"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Referrer-Policy"] = "same-origin"
+    response.headers["X-Frame-Options"] = "DENY"
+    fp = getattr(g, "seen_fp", None)
+    if fp and "device_fp" not in response.headers.get("Set-Cookie", ""):
+        # Echo the fingerprint the gate already trusted so later navigations send it.
+        existing = response.headers.getlist("Set-Cookie")
+        if not any(item.startswith("device_fp=") for item in existing):
+            response.set_cookie(
+                "device_fp",
+                fp,
+                httponly=False,
+                samesite="Lax",
+                secure=cookie_secure(),
+                max_age=30 * 24 * 3600,
+                path="/",
+            )
+    return response
+
+
+@app.context_processor
+def inject_globals():
+    user = getattr(g, "user", None)
+    return {
+        "current_user": user,
+        "demo_otp_exposed": config.DEMO_EXPOSE_OTP,
+        "reason_text": risk_engine.REASON_TEXT,
+        "policy": risk_engine.public_info(),
+    }
+
+
+@app.get("/favicon.svg")
+def favicon():
+    return send_from_directory(os.path.join(config.ROOT, "public"), "favicon.svg")
+
+
+@app.get("/favicon.ico")
+def favicon_ico():
+    return redirect("/favicon.svg")
+
+
+@app.get("/")
+def login_page():
+    auth = resolve_auth()
+    if auth and not int(auth["session"].get("revoked") or 0):
+        return redirect(home_for(auth["session"]["role"]))
+    return render_template("login.html", accounts=config.DEMO_ACCOUNTS, next_path=request.args.get("next", ""))
+
+
+@app.post("/api/login")
+def login():
+    payload = request_payload()
+    username = str(payload.get("username") or "").strip().lower()
+    password = str(payload.get("password") or "")
+    ip = client_ip()
+    if _login_blocked(ip):
+        if wants_json():
+            return json_error(429, error="rate_limited", message="Too many sign-in attempts. Wait a few minutes.")
+        return render_template(
+            "login.html",
+            accounts=config.DEMO_ACCOUNTS,
+            error="Too many sign-in attempts. Wait a few minutes.",
+            next_path="",
+        ), 429
+
+    user = database.get_user(username)
+    password_ok = False
+    if user is None:
+        check_password_hash(_DUMMY_HASH, password)
+    else:
+        password_ok = check_password_hash(user["password_hash"], password)
+    if not password_ok:
+        _note_login_failure(ip)
+        if wants_json():
+            return json_error(401, error="invalid_credentials", message="Invalid username or password")
+        return render_template(
+            "login.html",
+            accounts=config.DEMO_ACCOUNTS,
+            error="Invalid username or password",
+            next_path="",
+        ), 401
+
+    _clear_login_failures(ip)
+    fp = normalize_fp(payload.get("fingerprint")) or request_fingerprint()
+    ua = normalize_ua(request.headers.get("User-Agent"))
+    session = database.create_session(
+        user=user,
+        jti=secrets.token_urlsafe(24),
+        ip=ip,
+        ua=ua,
+        fp=fp,
+    )
+    token = issue_token(session)
+    destination = safe_next(payload.get("next"), session["role"])
+    body = {
+        "ok": True,
+        "token": token,
+        "redirect": destination,
+        "user": {
+            "username": session["username"],
+            "role": session["role"],
+            "display_name": session["display_name"],
+        },
+    }
+    if wants_json():
+        response = jsonify(body)
+    else:
+        response = redirect(destination)
+    return set_auth_cookies(response, token, fp)
+
+
+@app.post("/api/logout")
+def logout():
+    session = getattr(g, "session", None)
+    if session and not int(session.get("revoked") or 0):
+        database.revoke_session(session["id"], "logout")
+    if wants_json():
+        response = jsonify({"ok": True})
+    else:
+        response = redirect("/")
+    return clear_auth_cookie(response)
+
+
+@app.get("/api/health")
+def health():
+    ensure_ready()
+    return jsonify(
+        {
+            "ok": True,
+            "service": "aegis-session-hijack-detector",
+            "database": "postgres" if database.using_postgres() else "sqlite",
+            "users": database.user_count(),
+            "model": True,
+        }
+    )
+
+
+@app.get("/api/model")
+def model_info():
+    ensure_ready()
+    return jsonify({"ok": True, **risk_engine.public_info()})
+
+
+@app.get("/dashboard")
+def dashboard():
+    account = config.ACCOUNTS.get(g.user["username"], config.ACCOUNTS["karan"])
+    history = database.session_telemetry(g.session["id"], limit=6)
+    session_row = database.get_session_by_id(g.session["id"]) or g.session
+    return render_template(
+        "dashboard.html",
+        account=account,
+        risk=g.risk,
+        history=history,
+        session_row=session_row,
+    )
+
+
+@app.get("/api/me")
+def me():
+    return jsonify(
+        {
+            "ok": True,
+            "user": {
+                "username": g.user["username"],
+                "role": g.user["role"],
+                "display_name": g.user["display_name"],
+            },
+            "session_id": g.session["id"],
+            **g.risk.as_dict(),
+        }
+    )
+
+
+@app.get("/api/dashboard")
+def api_dashboard():
+    account = config.ACCOUNTS.get(g.user["username"], config.ACCOUNTS["karan"])
+    return jsonify(
+        {
+            "ok": True,
+            "user": {
+                "username": g.user["username"],
+                "role": g.user["role"],
+                "display_name": g.user["display_name"],
+            },
+            "account": {
+                "holder": account["holder"],
+                "number": account["account"],
+                "balance": account["balance"],
+                "branch": account["branch"],
+            },
+            "baseline": {
+                "ip": g.session["baseline_ip"],
+                "user_agent": g.session["baseline_ua"],
+                "fingerprint": g.session["baseline_fp"],
+            },
+            **g.risk.as_dict(),
+        }
+    )
+
+
+@app.get("/step-up")
+def step_up_page():
+    session = database.get_session_by_id(g.session["id"])
+    if session is None or int(session.get("revoked") or 0):
+        return _revoked_response(already=True)
+    if not int(session.get("pending_step_up") or 0):
+        return redirect(home_for(session["role"]))
+    reasons = [part for part in (session.get("last_reasons") or "").split(",") if part]
+    return render_template(
+        "stepup.html",
+        otp=session.get("otp_code") if config.DEMO_EXPOSE_OTP else None,
+        score=session.get("last_score"),
+        reasons=reasons,
+        expires=session.get("otp_expires"),
+    )
+
+
+@app.post("/api/step-up/verify")
+def verify_step_up():
+    session = database.get_session_by_id(g.session["id"])
+    if session is None or int(session.get("revoked") or 0):
+        return _revoked_response(already=True)
+    if not int(session.get("pending_step_up") or 0) or not session.get("otp_code"):
+        return json_error(400, error="no_challenge", message="No step-up challenge is waiting")
+    expires = session.get("otp_expires")
+    if expires and _parse_iso(expires) < now_utc():
+        return json_error(400, error="otp_expired", message="That code expired. Open a protected page to get a new one.")
+
+    payload = request_payload()
+    code = str(payload.get("otp") or "").strip()
+    if not secrets.compare_digest(code, str(session["otp_code"])):
+        attempts = int(session.get("otp_attempts") or 0) + 1
+        lockout = attempts >= 5
+        database.mark_otp_failure(session["id"], attempts, revoke=lockout)
+        if lockout:
+            if wants_json():
+                return json_error(403, decision="REVOKE", error="otp_failed", message="Too many incorrect codes. Session revoked.")
+            return render_template("revoked.html", result=None, already=True), 403
+        remaining = 5 - attempts
+        message = f"Incorrect code. {remaining} attempts left."
+        if wants_json():
+            return json_error(401, error="otp_incorrect", message=message)
+        reasons = [part for part in (session.get("last_reasons") or "").split(",") if part]
+        return render_template(
+            "stepup.html",
+            otp=session.get("otp_code") if config.DEMO_EXPOSE_OTP else None,
+            score=session.get("last_score"),
+            reasons=reasons,
+            expires=session.get("otp_expires"),
+            error=message,
+        ), 401
+
+    ip = client_ip()
+    ua = normalize_ua(request.headers.get("User-Agent"))
+    fp = request_fingerprint() or session.get("baseline_fp") or ""
+    database.complete_step_up(session, ip=ip, ua=ua, fp=fp)
+    destination = home_for(session["role"])
+    if wants_json():
+        return jsonify({"ok": True, "decision": "ALLOW", "redirect": destination, "message": "Context rebound to this device"})
+    return redirect(destination)
+
+
+@app.get("/admin")
+def admin_page():
+    return render_template("admin.html")
+
+
+@app.get("/api/admin/overview")
+def admin_overview():
+    def present_fp(value: str | None, match) -> str:
+        if match is None:
+            return "missing"
+        return "match" if int(match) == 1 else "mismatch"
+
+    telemetry = []
+    for row in database.list_telemetry(80):
+        telemetry.append(
+            {
+                "id": row["id"],
+                "created_at": row["created_at"],
+                "username": row["username"],
+                "ip": row["ip"],
+                "user_agent": row["user_agent"],
+                "fingerprint_match": present_fp(row.get("fingerprint"), row.get("fp_match")),
+                "gap_ms": row["gap_ms"],
+                "risk_score": row["risk_score"],
+                "decision": row["decision"],
+                "reasons": row["reasons"] or "",
+            }
+        )
+    sessions = []
+    for row in database.list_sessions(30):
+        fp = row.get("baseline_fp") or ""
+        sessions.append(
+            {
+                "id": row["id"],
+                "username": row["username"],
+                "role": row["role"],
+                "display_name": row["display_name"],
+                "ip": row["baseline_ip"],
+                "user_agent": row["baseline_ua"],
+                "fingerprint": (fp[:12] + "…") if len(fp) > 12 else fp,
+                "created_at": row["created_at"],
+                "last_seen": row["last_seen"],
+                "revoked": bool(row["revoked"]),
+                "pending_step_up": bool(row["pending_step_up"]),
+                "request_count": row["request_count"],
+                "last_score": row["last_score"],
+                "last_decision": row["last_decision"],
+                "current": row["id"] == g.session["id"],
+            }
+        )
+    return jsonify(
+        {
+            "ok": True,
+            "stats": database.stats(),
+            "sessions": sessions,
+            "telemetry": telemetry,
+            **g.risk.as_dict(),
+        }
+    )
+
+
+@app.post("/api/admin/sessions/<int:session_id>/revoke")
+def admin_revoke(session_id: int):
+    target = database.get_session_by_id(session_id)
+    if target is None:
+        return json_error(404, error="not_found", message="Session not found")
+    if int(target.get("revoked") or 0):
+        return jsonify({"ok": True, "already": True})
+    database.revoke_session(session_id, "admin_revoke")
+    log.info("Admin %s revoked session %s (%s)", g.user["username"], session_id, target["username"])
+    return jsonify({"ok": True, "revoked": session_id})
+
+
+@app.errorhandler(404)
+def not_found(_exc):
+    if request.path.startswith("/api/") or wants_json():
+        return json_error(404, error="not_found", message="Route not found")
+    return render_template("not_found.html"), 404
+
+
+@app.errorhandler(Exception)
+def unhandled(exc):
+    if isinstance(exc, HTTPException):
+        return exc.get_response()
+    log.exception("request failed")
+    if request.path.startswith("/api/"):
+        return json_error(500, error="server_error", message="Unexpected server error")
+    return render_template("not_found.html", server_error=True), 500
+
+
+ensure_ready()
+
+
+if __name__ == "__main__":
+    port = int(os.environ.get("PORT", "5000"))
+    app.run(host="0.0.0.0", port=port, debug=False, threaded=True)

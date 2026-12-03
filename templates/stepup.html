@@ -1,0 +1,42 @@
+{% extends "base.html" %}
+{% block page_id %}stepup{% endblock %}
+{% block title %}Step-up{% endblock %}
+{% block main %}
+<section class="narrow card">
+  <p class="kicker">Additional verification</p>
+  <h1>Confirm it is still you.</h1>
+  <p class="lede">This session drifted from its login baseline. The request was not served. A correct code rebinds the baseline to the context you are using now.</p>
+  <div class="step-grid">
+    <div>
+      <p class="kicker">Risk score</p>
+      <p class="amount amount-sm">{{ score if score is not none else '—' }}</p>
+    </div>
+    <ul class="reasons">
+      {% for code in reasons %}
+        <li>{{ reason_text.get(code, code) }}</li>
+      {% else %}
+        <li>Context check requested a step-up.</li>
+      {% endfor %}
+    </ul>
+  </div>
+  {% if demo_otp_exposed and otp %}
+    <div class="otp-box">
+      <p class="kicker">Demo code</p>
+      <p class="otp" id="demo-otp">{{ otp }}</p>
+      <button class="btn ghost" type="button" id="copy-otp">Copy code</button>
+      <p class="fine">A production build would send this by SMS or email and would not render it. Server logs print it as well. Set <span class="mono">DEMO_EXPOSE_OTP=0</span> to hide it.</p>
+    </div>
+  {% else %}
+    <p class="alert">Enter the code from the server log. This deployment does not print the OTP on screen.</p>
+  {% endif %}
+  {% if error %}
+    <p class="alert" role="alert">{{ error }}</p>
+  {% endif %}
+  <form id="otp-form" method="post" action="/api/step-up/verify">
+    <label for="otp">One-time code</label>
+    <input id="otp" name="otp" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" required placeholder="6 digits">
+    <button class="btn primary" type="submit">Verify and rebind</button>
+    <p id="otp-error" class="alert" hidden></p>
+  </form>
+</section>
+{% endblock %}

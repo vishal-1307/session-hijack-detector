@@ -1,0 +1,574 @@
+"""SQLite by default, PostgreSQL when DATABASE_URL is set.
+
+On Vercel the SQLite file lives in /tmp. Tables and the demo users are
+created on startup, so a cold start can serve the viva without a migrate step.
+"""
+
+from __future__ import annotations
+
+import os
+import sqlite3
+from contextlib import contextmanager
+from datetime import datetime, timezone
+
+import config
+
+_postgres = None
+
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def using_postgres() -> bool:
+    return bool(config.DATABASE_URL)
+
+
+def sqlite_file() -> str:
+    if config.SQLITE_PATH:
+        return config.SQLITE_PATH
+    if config.on_vercel():
+        return "/tmp/ca_sentinel.db"
+    path = os.path.join(config.ROOT, "data", "ca_sentinel.db")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    return path
+
+
+def _adapt(sql: str) -> str:
+    if using_postgres():
+        return sql.replace("?", "%s")
+    return sql
+
+
+@contextmanager
+def connection():
+    if using_postgres():
+        global _postgres
+        if _postgres is None:
+            import psycopg2
+            import psycopg2.extras
+
+            _postgres = (psycopg2, psycopg2.extras)
+        psycopg2, extras = _postgres
+        url = config.DATABASE_URL
+        if url.startswith("postgres://"):
+            url = "postgresql://" + url[len("postgres://") :]
+        conn = psycopg2.connect(url, cursor_factory=extras.RealDictCursor)
+        try:
+            yield conn
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+        return
+
+    conn = sqlite3.connect(sqlite_file(), timeout=5)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout=3000")
+    conn.execute("PRAGMA foreign_keys=ON")
+    try:
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def _row(row) -> dict | None:
+    if row is None:
+        return None
+    if isinstance(row, sqlite3.Row):
+        return dict(row)
+    return dict(row)
+
+
+def execute(sql: str, params: tuple = ()):
+    with connection() as conn:
+        cur = conn.cursor()
+        cur.execute(_adapt(sql), params)
+        return cur
+
+
+def query_one(sql: str, params: tuple = ()) -> dict | None:
+    with connection() as conn:
+        cur = conn.cursor()
+        cur.execute(_adapt(sql), params)
+        return _row(cur.fetchone())
+
+
+def query_all(sql: str, params: tuple = ()) -> list[dict]:
+    with connection() as conn:
+        cur = conn.cursor()
+        cur.execute(_adapt(sql), params)
+        return [_row(row) for row in cur.fetchall()]
+
+
+def _insert(sql: str, params: tuple) -> int:
+    with connection() as conn:
+        cur = conn.cursor()
+        if using_postgres():
+            cur.execute(_adapt(sql) + " RETURNING id", params)
+            return int(_row(cur.fetchone())["id"])
+        cur.execute(sql, params)
+        return int(cur.lastrowid)
+
+
+_SQLITE_SCHEMA = (
+    """
+    CREATE TABLE IF NOT EXISTS users (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        username TEXT NOT NULL UNIQUE,
+        password_hash TEXT NOT NULL,
+        role TEXT NOT NULL,
+        display_name TEXT NOT NULL,
+        created_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS sessions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id INTEGER NOT NULL,
+        username TEXT NOT NULL,
+        role TEXT NOT NULL,
+        display_name TEXT NOT NULL,
+        jti TEXT NOT NULL UNIQUE,
+        baseline_ip TEXT NOT NULL,
+        baseline_ua TEXT NOT NULL,
+        baseline_fp TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        last_seen TEXT NOT NULL,
+        revoked INTEGER NOT NULL DEFAULT 0,
+        revoke_reason TEXT,
+        pending_step_up INTEGER NOT NULL DEFAULT 0,
+        otp_code TEXT,
+        otp_expires TEXT,
+        otp_attempts INTEGER NOT NULL DEFAULT 0,
+        request_count INTEGER NOT NULL DEFAULT 0,
+        burst_run INTEGER NOT NULL DEFAULT 0,
+        last_score INTEGER,
+        last_base REAL,
+        last_decision TEXT,
+        last_reasons TEXT
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS telemetry (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        created_at TEXT NOT NULL,
+        session_id INTEGER,
+        username TEXT NOT NULL,
+        ip TEXT,
+        user_agent TEXT,
+        fingerprint TEXT,
+        fp_match INTEGER,
+        gap_ms INTEGER,
+        risk_score INTEGER,
+        base_score REAL,
+        decision TEXT NOT NULL,
+        reasons TEXT
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_telemetry_session_time ON telemetry (session_id, created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions (username, revoked)",
+)
+
+_POSTGRES_SCHEMA = (
+    """
+    CREATE TABLE IF NOT EXISTS users (
+        id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+        username TEXT NOT NULL UNIQUE,
+        password_hash TEXT NOT NULL,
+        role TEXT NOT NULL,
+        display_name TEXT NOT NULL,
+        created_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS sessions (
+        id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+        user_id BIGINT NOT NULL,
+        username TEXT NOT NULL,
+        role TEXT NOT NULL,
+        display_name TEXT NOT NULL,
+        jti TEXT NOT NULL UNIQUE,
+        baseline_ip TEXT NOT NULL,
+        baseline_ua TEXT NOT NULL,
+        baseline_fp TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        last_seen TEXT NOT NULL,
+        revoked INTEGER NOT NULL DEFAULT 0,
+        revoke_reason TEXT,
+        pending_step_up INTEGER NOT NULL DEFAULT 0,
+        otp_code TEXT,
+        otp_expires TEXT,
+        otp_attempts INTEGER NOT NULL DEFAULT 0,
+        request_count INTEGER NOT NULL DEFAULT 0,
+        burst_run INTEGER NOT NULL DEFAULT 0,
+        last_score INTEGER,
+        last_base DOUBLE PRECISION,
+        last_decision TEXT,
+        last_reasons TEXT
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS telemetry (
+        id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+        created_at TEXT NOT NULL,
+        session_id BIGINT,
+        username TEXT NOT NULL,
+        ip TEXT,
+        user_agent TEXT,
+        fingerprint TEXT,
+        fp_match INTEGER,
+        gap_ms INTEGER,
+        risk_score INTEGER,
+        base_score DOUBLE PRECISION,
+        decision TEXT NOT NULL,
+        reasons TEXT
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_telemetry_session_time ON telemetry (session_id, created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions (username, revoked)",
+)
+
+
+def init_db() -> None:
+    statements = _POSTGRES_SCHEMA if using_postgres() else _SQLITE_SCHEMA
+    with connection() as conn:
+        cur = conn.cursor()
+        for statement in statements:
+            cur.execute(statement)
+
+
+def seed_users(password_hash_for) -> None:
+    """Insert demo accounts that are not already present."""
+    created = now_iso()
+    for account in config.DEMO_ACCOUNTS:
+        existing = query_one("SELECT id FROM users WHERE username = ?", (account["username"],))
+        if existing:
+            continue
+        _insert(
+            """
+            INSERT INTO users (username, password_hash, role, display_name, created_at)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (
+                account["username"],
+                password_hash_for(account["password"]),
+                account["role"],
+                account["display_name"],
+                created,
+            ),
+        )
+
+
+def get_user(username: str) -> dict | None:
+    return query_one("SELECT * FROM users WHERE username = ?", (username,))
+
+
+def user_count() -> int:
+    row = query_one("SELECT COUNT(*) AS n FROM users")
+    return int(row["n"]) if row else 0
+
+
+def create_session(
+    *,
+    user: dict,
+    jti: str,
+    ip: str,
+    ua: str,
+    fp: str,
+) -> dict:
+    created = now_iso()
+    session_id = _insert(
+        """
+        INSERT INTO sessions (
+            user_id, username, role, display_name, jti,
+            baseline_ip, baseline_ua, baseline_fp,
+            created_at, last_seen, revoked, pending_step_up,
+            otp_attempts, request_count, burst_run
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, 0)
+        """,
+        (
+            user["id"],
+            user["username"],
+            user["role"],
+            user["display_name"],
+            jti,
+            ip,
+            ua,
+            fp,
+            created,
+            created,
+        ),
+    )
+    return get_session_by_id(session_id)
+
+
+def get_session_by_jti(jti: str) -> dict | None:
+    return query_one("SELECT * FROM sessions WHERE jti = ?", (jti,))
+
+
+def get_session_by_id(session_id: int) -> dict | None:
+    return query_one("SELECT * FROM sessions WHERE id = ?", (session_id,))
+
+
+def recent_telemetry_count(session_id: int, since_iso: str) -> int:
+    row = query_one(
+        """
+        SELECT COUNT(*) AS n FROM telemetry
+        WHERE session_id = ? AND created_at >= ?
+        """,
+        (session_id, since_iso),
+    )
+    return int(row["n"]) if row else 0
+
+
+def apply_score(
+    *,
+    session_id: int,
+    seen_at: str,
+    ip: str,
+    ua: str,
+    fp: str,
+    fp_match: int | None,
+    gap_ms: int | None,
+    risk_score: int | None,
+    base_score: float | None,
+    decision: str,
+    reasons: str,
+    burst_run: int,
+    request_count: int,
+    revoked: int,
+    revoke_reason: str | None,
+    pending_step_up: int,
+    otp_code: str | None,
+    otp_expires: str | None,
+    otp_attempts: int,
+    baseline_fp: str,
+) -> None:
+    with connection() as conn:
+        cur = conn.cursor()
+        cur.execute(
+            _adapt(
+                """
+                UPDATE sessions SET
+                    last_seen = ?,
+                    request_count = ?,
+                    burst_run = ?,
+                    revoked = ?,
+                    revoke_reason = ?,
+                    pending_step_up = ?,
+                    otp_code = ?,
+                    otp_expires = ?,
+                    otp_attempts = ?,
+                    last_score = ?,
+                    last_base = ?,
+                    last_decision = ?,
+                    last_reasons = ?,
+                    baseline_fp = ?
+                WHERE id = ?
+                """
+            ),
+            (
+                seen_at,
+                request_count,
+                burst_run,
+                revoked,
+                revoke_reason,
+                pending_step_up,
+                otp_code,
+                otp_expires,
+                otp_attempts,
+                risk_score,
+                base_score,
+                decision,
+                reasons,
+                baseline_fp,
+                session_id,
+            ),
+        )
+        cur.execute(
+            _adapt(
+                """
+                INSERT INTO telemetry (
+                    created_at, session_id, username, ip, user_agent, fingerprint,
+                    fp_match, gap_ms, risk_score, base_score, decision, reasons
+                )
+                SELECT ?, id, username, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                FROM sessions WHERE id = ?
+                """
+            ),
+            (
+                seen_at,
+                ip,
+                ua,
+                fp,
+                fp_match,
+                gap_ms,
+                risk_score,
+                base_score,
+                decision,
+                reasons,
+                session_id,
+            ),
+        )
+
+
+def log_revoked_attempt(session: dict, *, ip: str, ua: str, fp: str) -> None:
+    seen_at = now_iso()
+    with connection() as conn:
+        cur = conn.cursor()
+        cur.execute(
+            _adapt(
+                """
+                INSERT INTO telemetry (
+                    created_at, session_id, username, ip, user_agent, fingerprint,
+                    fp_match, gap_ms, risk_score, base_score, decision, reasons
+                ) VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, 'REVOKE', 'session_revoked')
+                """
+            ),
+            (seen_at, session["id"], session["username"], ip, ua, fp),
+        )
+
+
+def mark_otp_failure(session_id: int, attempts: int, *, revoke: bool) -> None:
+    if revoke:
+        execute(
+            """
+            UPDATE sessions
+            SET otp_attempts = ?, revoked = 1, revoke_reason = 'otp_failed',
+                pending_step_up = 0, last_decision = 'REVOKE', last_reasons = 'otp_failed'
+            WHERE id = ?
+            """,
+            (attempts, session_id),
+        )
+        return
+    execute(
+        "UPDATE sessions SET otp_attempts = ? WHERE id = ?",
+        (attempts, session_id),
+    )
+
+
+def complete_step_up(session: dict, *, ip: str, ua: str, fp: str) -> None:
+    seen_at = now_iso()
+    with connection() as conn:
+        cur = conn.cursor()
+        cur.execute(
+            _adapt(
+                """
+                UPDATE sessions SET
+                    baseline_ip = ?,
+                    baseline_ua = ?,
+                    baseline_fp = ?,
+                    pending_step_up = 0,
+                    otp_code = NULL,
+                    otp_expires = NULL,
+                    otp_attempts = 0,
+                    burst_run = 0,
+                    last_seen = ?,
+                    last_decision = 'ALLOW',
+                    last_reasons = 'step_up_passed',
+                    last_score = 0
+                WHERE id = ?
+                """
+            ),
+            (ip, ua, fp, seen_at, session["id"]),
+        )
+        cur.execute(
+            _adapt(
+                """
+                INSERT INTO telemetry (
+                    created_at, session_id, username, ip, user_agent, fingerprint,
+                    fp_match, gap_ms, risk_score, base_score, decision, reasons
+                ) VALUES (?, ?, ?, ?, ?, ?, 1, NULL, 0, 0, 'ALLOW', 'step_up_passed')
+                """
+            ),
+            (seen_at, session["id"], session["username"], ip, ua, fp),
+        )
+
+
+def revoke_session(session_id: int, reason: str) -> None:
+    execute(
+        """
+        UPDATE sessions
+        SET revoked = 1, revoke_reason = ?, pending_step_up = 0,
+            last_decision = 'REVOKE', last_reasons = ?
+        WHERE id = ?
+        """,
+        (reason, reason, session_id),
+    )
+
+
+def list_sessions(limit: int = 30) -> list[dict]:
+    return query_all(
+        """
+        SELECT id, username, role, display_name, baseline_ip, baseline_ua, baseline_fp,
+               created_at, last_seen, revoked, revoke_reason, pending_step_up,
+               request_count, last_score, last_decision
+        FROM sessions
+        ORDER BY id DESC
+        LIMIT ?
+        """,
+        (limit,),
+    )
+
+
+def list_telemetry(limit: int = 80) -> list[dict]:
+    return query_all(
+        """
+        SELECT id, created_at, username, ip, user_agent, fingerprint, fp_match,
+               gap_ms, risk_score, decision, reasons
+        FROM telemetry
+        ORDER BY id DESC
+        LIMIT ?
+        """,
+        (limit,),
+    )
+
+
+def session_telemetry(session_id: int, limit: int = 8) -> list[dict]:
+    return query_all(
+        """
+        SELECT created_at, risk_score, decision, reasons, gap_ms
+        FROM telemetry
+        WHERE session_id = ?
+        ORDER BY id DESC
+        LIMIT ?
+        """,
+        (session_id, limit),
+    )
+
+
+def stats() -> dict:
+    row = query_one(
+        """
+        SELECT
+            SUM(CASE WHEN revoked = 0 THEN 1 ELSE 0 END) AS active_sessions,
+            SUM(CASE WHEN revoked = 1 THEN 1 ELSE 0 END) AS revoked_sessions,
+            COUNT(*) AS sessions
+        FROM sessions
+        """
+    ) or {}
+    score = query_one(
+        """
+        SELECT AVG(risk_score) AS avg_score,
+               SUM(CASE WHEN decision = 'STEP_UP' THEN 1 ELSE 0 END) AS step_ups,
+               SUM(CASE WHEN decision = 'REVOKE' THEN 1 ELSE 0 END) AS revokes
+        FROM telemetry
+        WHERE risk_score IS NOT NULL
+        """
+    ) or {}
+    avg = score.get("avg_score")
+    return {
+        "active_sessions": int(row.get("active_sessions") or 0),
+        "revoked_sessions": int(row.get("revoked_sessions") or 0),
+        "sessions": int(row.get("sessions") or 0),
+        "avg_score": round(float(avg), 1) if avg is not None else None,
+        "step_ups": int(score.get("step_ups") or 0),
+        "revokes": int(score.get("revokes") or 0),
+    }

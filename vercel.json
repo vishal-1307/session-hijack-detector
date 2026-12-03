@@ -1,0 +1,9 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "functions": {
+    "app.py": {
+      "maxDuration": 60,
+      "excludeFiles": "{.venv/**,venv/**,data/**,tests/**,**/__pycache__/**,.git/**,attack_simulator.py,run.bat}"
+    }
+  }
+}

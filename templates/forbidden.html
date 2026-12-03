@@ -1,0 +1,11 @@
+{% extends "base.html" %}
+{% block page_id %}forbidden{% endblock %}
+{% block title %}Forbidden{% endblock %}
+{% block main %}
+<section class="narrow card">
+  <p class="kicker">Role check</p>
+  <h1>The admin console is closed to this account.</h1>
+  <p class="lede">Sign in as <span class="mono">admin</span> to see telemetry and revoke sessions. The customer account can only open its own dashboard.</p>
+  <a class="btn primary" href="/dashboard">Back to account</a>
+</section>
+{% endblock %}

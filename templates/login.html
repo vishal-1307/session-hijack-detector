@@ -1,0 +1,44 @@
+{% extends "base.html" %}
+{% block page_id %}login{% endblock %}
+{% block title %}Sign in{% endblock %}
+{% block main %}
+<section class="split">
+  <div class="hero card">
+    <p class="kicker">CA project · adaptive authentication</p>
+    <h1>Session hijack detection that watches the context, not just the token.</h1>
+    <p class="lede">After login, every protected request is scored against the session baseline: IP, User-Agent, device fingerprint, and how fast the requests arrive. An Isolation Forest supplies the timing prior. Fixed penalties enforce context binding.</p>
+    <ul class="signals">
+      <li><span>IP</span> A new network raises the score.</li>
+      <li><span>UA</span> A different client raises the score.</li>
+      <li><span>FP</span> SHA-256 device fingerprint, header or cookie.</li>
+      <li><span>Burst</span> A scrape is not a person clicking.</li>
+    </ul>
+  </div>
+  <div class="card auth-card">
+    <h2>Sign in</h2>
+    <p class="muted">Demo passwords are public on purpose. This is a viva build, not a bank.</p>
+    {% if error %}
+      <p class="alert" role="alert">{{ error }}</p>
+    {% endif %}
+    <form id="login-form" method="post" action="/api/login">
+      <input type="hidden" name="next" value="{{ next_path }}">
+      <input type="hidden" name="fingerprint" id="fingerprint" value="">
+      <label for="username">Username</label>
+      <input id="username" name="username" autocomplete="username" required value="karan">
+      <label for="password">Password</label>
+      <input id="password" name="password" type="password" autocomplete="current-password" required value="Password@123">
+      <button class="btn primary" type="submit">Enter session</button>
+      <p id="login-error" class="alert" hidden></p>
+    </form>
+    <div class="cred-grid">
+      {% for account in accounts %}
+        <button class="cred" type="button" data-user="{{ account.username }}" data-pass="{{ account.password }}">
+          <strong>{{ account.username }}</strong>
+          <span>{{ account.password }}</span>
+          <em>{{ account.role }}</em>
+        </button>
+      {% endfor %}
+    </div>
+  </div>
+</section>
+{% endblock %}

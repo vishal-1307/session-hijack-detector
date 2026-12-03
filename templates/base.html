@@ -1,0 +1,50 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}Aegis{% endblock %} · Session Hijack Detector</title>
+  <meta name="description" content="Context-aware adaptive authentication and session hijack detector.">
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body data-page="{% block page_id %}app{% endblock %}">
+  <div class="ambient" aria-hidden="true"></div>
+  <div class="shell">
+    <header class="topbar">
+      <a class="brand" href="/">
+        <span class="mark" aria-hidden="true"></span>
+        <span>
+          <strong>Aegis</strong>
+          <small>Context-aware session shield</small>
+        </span>
+      </a>
+      <nav class="topnav">
+        {% if current_user %}
+          <span class="who">
+            <span class="who-name">{{ current_user.display_name }}</span>
+            <span class="pill">{{ current_user.role }}</span>
+          </span>
+          {% if current_user.role == 'admin' %}
+            <a href="/admin">Admin</a>
+          {% endif %}
+          <a href="/dashboard">Account</a>
+          <form method="post" action="/api/logout">
+            <button class="btn ghost" type="submit">Logout</button>
+          </form>
+        {% else %}
+          <a href="/">Sign in</a>
+        {% endif %}
+      </nav>
+    </header>
+    <main>
+      {% block main %}{% endblock %}
+    </main>
+    <footer class="foot">
+      <span>Vishal Thakur · BCA Cybersecurity · Lovely Professional University</span>
+      <span class="bands">0–39 Allow · 40–74 Step-up · 75–100 Revoke</span>
+    </footer>
+  </div>
+  <script src="/static/app.js"></script>
+</body>
+</html>

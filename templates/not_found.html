@@ -1,0 +1,10 @@
+{% extends "base.html" %}
+{% block page_id %}missing{% endblock %}
+{% block title %}Not found{% endblock %}
+{% block main %}
+<section class="narrow card">
+  <p class="kicker">{% if server_error %}Error{% else %}404{% endif %}</p>
+  <h1>{% if server_error %}Something broke while scoring that request.{% else %}That route is not part of this demo.{% endif %}</h1>
+  <a class="btn primary" href="/">Go to sign in</a>
+</section>
+{% endblock %}
