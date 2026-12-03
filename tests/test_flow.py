@@ -1,0 +1,178 @@
+import json
+import os
+import tempfile
+import time
+import unittest
+
+os.environ["SQLITE_PATH"] = os.path.join(tempfile.mkdtemp(prefix="aegis-"), "test.db")
+os.environ["JWT_SECRET"] = "unit-test-secret"
+os.environ["DEMO_EXPOSE_OTP"] = "1"
+os.environ.pop("DATABASE_URL", None)
+os.environ.pop("VERCEL", None)
+
+import app as appmod  # noqa: E402
+
+UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AegisTest/1.0"
+UA_OTHER = "Mozilla/5.0 (X11; Linux x86_64) AegisTest/2.0"
+IP = "203.0.113.10"
+IP_OTHER = "203.0.113.99"
+FP = "a" * 64
+FP_OTHER = "b" * 64
+
+
+class FlowTests(unittest.TestCase):
+    def setUp(self):
+        self.client = appmod.app.test_client()
+
+    def auth_headers(self, token, ua=UA, ip=IP, fp=FP):
+        return {
+            "Authorization": f"Bearer {token}",
+            "User-Agent": ua,
+            "X-Forwarded-For": ip,
+            "X-Device-Fingerprint": fp,
+            "Accept": "application/json",
+        }
+
+    def login(self, username="karan", password="Password@123", ua=UA, ip=IP, fp=FP):
+        response = self.client.post(
+            "/api/login",
+            json={"username": username, "password": password, "fingerprint": fp},
+            headers={"User-Agent": ua, "X-Forwarded-For": ip, "Accept": "application/json"},
+        )
+        self.assertEqual(response.status_code, 200, response.get_json())
+        return response.get_json()["token"]
+
+    def dash(self, token, **kwargs):
+        return self.client.get("/api/dashboard", headers=self.auth_headers(token, **kwargs))
+
+    def test_login_accepts_json_body_without_json_content_type(self):
+        response = self.client.post(
+            "/api/login",
+            data=json.dumps({"username": "karan", "password": "Password@123", "fingerprint": FP}),
+            headers={
+                "Content-Type": "text/plain",
+                "Accept": "application/json",
+                "User-Agent": UA,
+                "X-Forwarded-For": IP,
+            },
+        )
+        self.assertEqual(response.status_code, 200, response.get_json())
+
+    def test_simulated_ip_overrides_forwarded_for(self):
+        token = self.login()
+        response = self.client.get(
+            "/api/dashboard",
+            headers={
+                **self.auth_headers(token),
+                "X-Forwarded-For": "198.51.100.20",
+                "X-Simulated-IP": IP,
+            },
+        )
+        body = response.get_json()
+        self.assertEqual(response.status_code, 200, body)
+        self.assertTrue(body["signals"]["ip_match"])
+
+    def test_health_and_bad_password(self):
+        health = self.client.get("/api/health")
+        self.assertEqual(health.status_code, 200)
+        self.assertGreaterEqual(health.get_json()["users"], 2)
+        bad = self.client.post("/api/login", json={"username": "karan", "password": "nope"})
+        self.assertEqual(bad.status_code, 401)
+
+    def test_browser_form_login_renders_dashboard(self):
+        response = self.client.post(
+            "/api/login",
+            data={"username": "karan", "password": "Password@123", "fingerprint": FP},
+            headers={"User-Agent": UA, "X-Forwarded-For": IP, "Accept": "text/html"},
+        )
+        self.assertEqual(response.status_code, 302, response.get_data(as_text=True))
+        page = self.client.get(
+            response.headers["Location"],
+            headers={"User-Agent": UA, "X-Forwarded-For": IP, "Accept": "text/html"},
+        )
+        self.assertEqual(page.status_code, 200, page.get_data(as_text=True)[:500])
+        self.assertIn("2,48,930.75", page.get_data(as_text=True))
+        self.assertIn("ALLOW", page.get_data(as_text=True))
+
+    def test_cookie_fingerprint_matches_without_header(self):
+        token = self.login()
+        self.client.set_cookie("device_fp", FP)
+        response = self.client.get(
+            "/api/dashboard",
+            headers={
+                "Authorization": f"Bearer {token}",
+                "User-Agent": UA,
+                "X-Forwarded-For": IP,
+                "Accept": "application/json",
+            },
+        )
+        body = response.get_json()
+        self.assertEqual(response.status_code, 200, body)
+        self.assertEqual(body["decision"], "ALLOW")
+        self.assertTrue(body["signals"]["fp_match"])
+        self.assertTrue(body["signals"]["first_request"])
+
+    def test_context_and_admin_revoke(self):
+        token = self.login()
+        time.sleep(0.35)
+        allowed = self.dash(token)
+        self.assertEqual(allowed.get_json()["decision"], "ALLOW")
+        time.sleep(0.35)
+        mild = self.dash(token, ua=UA_OTHER)
+        self.assertEqual(mild.status_code, 401)
+        self.assertEqual(mild.get_json()["decision"], "STEP_UP")
+        code = mild.get_json()["demo_otp"]
+        time.sleep(0.35)
+        stolen = self.dash(token, ua=UA_OTHER, ip=IP_OTHER, fp=FP_OTHER)
+        self.assertEqual(stolen.status_code, 403)
+        self.assertEqual(stolen.get_json()["decision"], "REVOKE")
+        self.assertGreaterEqual(stolen.get_json()["risk_score"], 75)
+
+        admin = self.login("admin", "Admin@123", ua="AdminBrowser/1.0", ip="10.1.1.1", fp="c" * 64)
+        overview = self.client.get("/api/admin/overview", headers=self.auth_headers(admin, ua="AdminBrowser/1.0", ip="10.1.1.1", fp="c" * 64))
+        self.assertEqual(overview.status_code, 200, overview.get_json())
+        self.assertTrue(overview.get_json()["telemetry"])
+        denied = self.client.get("/admin", headers=self.auth_headers(token))
+        self.assertEqual(denied.status_code, 403)
+
+        customer = self.login()
+        verified = self.client.post(
+            "/api/step-up/verify",
+            json={"otp": "000000"},
+            headers=self.auth_headers(customer),
+        )
+        self.assertEqual(verified.status_code, 400)
+
+        # A fresh mild challenge can be completed and then reused from the new UA.
+        time.sleep(0.35)
+        self.dash(customer)
+        time.sleep(0.35)
+        challenge = self.dash(customer, ua=UA_OTHER)
+        self.assertEqual(challenge.get_json()["decision"], "STEP_UP")
+        page_headers = self.auth_headers(customer, ua=UA_OTHER)
+        page_headers["Accept"] = "text/html"
+        page = self.client.get("/step-up", headers=page_headers)
+        self.assertEqual(page.status_code, 200)
+        self.assertIn(challenge.get_json()["demo_otp"], page.get_data(as_text=True))
+        ok = self.client.post(
+            "/api/step-up/verify",
+            json={"otp": challenge.get_json()["demo_otp"]},
+            headers=self.auth_headers(customer, ua=UA_OTHER),
+        )
+        self.assertEqual(ok.status_code, 200, ok.get_json())
+        time.sleep(0.35)
+        rebound = self.dash(customer, ua=UA_OTHER)
+        self.assertEqual(rebound.get_json()["decision"], "ALLOW")
+
+    def test_burst_eventually_revokes(self):
+        token = self.login(ua="BurstBrowser/1.0", ip="10.9.9.9", fp="d" * 64)
+        decisions = []
+        for _ in range(16):
+            response = self.dash(token, ua="BurstBrowser/1.0", ip="10.9.9.9", fp="d" * 64)
+            decisions.append(response.get_json().get("decision"))
+        self.assertEqual(decisions[0], "ALLOW")
+        self.assertIn("REVOKE", decisions)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,315 @@
+(function () {
+  const K = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+  ];
+
+  function rotr(n, x) {
+    return (x >>> n) | (x << (32 - n));
+  }
+
+  function sha256Bytes(bytes) {
+    const bitLen = bytes.length * 8;
+    const pad = new Uint8Array((((bytes.length + 9 + 63) >> 6) << 6));
+    pad.set(bytes);
+    pad[bytes.length] = 0x80;
+    const view = new DataView(pad.buffer);
+    view.setUint32(pad.length - 8, Math.floor(bitLen / 0x100000000));
+    view.setUint32(pad.length - 4, bitLen >>> 0);
+    const H = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
+    const w = new Uint32Array(64);
+    for (let i = 0; i < pad.length; i += 64) {
+      for (let t = 0; t < 16; t += 1) w[t] = view.getUint32(i + t * 4);
+      for (let t = 16; t < 64; t += 1) {
+        const s0 = rotr(7, w[t - 15]) ^ rotr(18, w[t - 15]) ^ (w[t - 15] >>> 3);
+        const s1 = rotr(17, w[t - 2]) ^ rotr(19, w[t - 2]) ^ (w[t - 2] >>> 10);
+        w[t] = (w[t - 16] + s0 + w[t - 7] + s1) >>> 0;
+      }
+      let a = H[0], b = H[1], c = H[2], d = H[3], e = H[4], f = H[5], g = H[6], h = H[7];
+      for (let t = 0; t < 64; t += 1) {
+        const s1 = rotr(6, e) ^ rotr(11, e) ^ rotr(25, e);
+        const ch = (e & f) ^ (~e & g);
+        const temp1 = (h + s1 + ch + K[t] + w[t]) >>> 0;
+        const s0 = rotr(2, a) ^ rotr(13, a) ^ rotr(22, a);
+        const maj = (a & b) ^ (a & c) ^ (b & c);
+        const temp2 = (s0 + maj) >>> 0;
+        h = g; g = f; f = e; e = (d + temp1) >>> 0; d = c; c = b; b = a; a = (temp1 + temp2) >>> 0;
+      }
+      H[0] = (H[0] + a) >>> 0;
+      H[1] = (H[1] + b) >>> 0;
+      H[2] = (H[2] + c) >>> 0;
+      H[3] = (H[3] + d) >>> 0;
+      H[4] = (H[4] + e) >>> 0;
+      H[5] = (H[5] + f) >>> 0;
+      H[6] = (H[6] + g) >>> 0;
+      H[7] = (H[7] + h) >>> 0;
+    }
+    return H.map(function (v) { return v.toString(16).padStart(8, "0"); }).join("");
+  }
+
+  async function sha256(text) {
+    const bytes = new TextEncoder().encode(text);
+    if (window.crypto && crypto.subtle) {
+      const digest = await crypto.subtle.digest("SHA-256", bytes);
+      return Array.from(new Uint8Array(digest)).map(function (b) {
+        return b.toString(16).padStart(2, "0");
+      }).join("");
+    }
+    return sha256Bytes(bytes);
+  }
+
+  function fingerprintSource() {
+    const nav = window.navigator || {};
+    const screenObj = window.screen || {};
+    let zone = "";
+    try { zone = Intl.DateTimeFormat().resolvedOptions().timeZone || ""; } catch (err) { zone = ""; }
+    // Window size is intentionally left out. Resizing the demo window, or
+    // docking devtools, must not look like a different device.
+    return [
+      nav.userAgent || "",
+      nav.language || "",
+      String(screenObj.colorDepth || ""),
+      zone,
+      String(nav.hardwareConcurrency || ""),
+      nav.platform || "",
+      String(nav.deviceMemory || ""),
+      String(nav.maxTouchPoints || ""),
+    ].join("||");
+  }
+
+  async function deviceFingerprint() {
+    return sha256(fingerprintSource());
+  }
+
+  function writeCookie(name, value) {
+    document.cookie = name + "=" + value + "; Path=/; Max-Age=2592000; SameSite=Lax";
+  }
+
+  async function ensureFingerprint() {
+    const fp = await deviceFingerprint();
+    writeCookie("device_fp", fp);
+    window.__deviceFp = fp;
+    const field = document.getElementById("fingerprint");
+    if (field) field.value = fp;
+    return fp;
+  }
+
+  function escapeHtml(value) {
+    return String(value == null ? "" : value)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  function localTime(iso) {
+    if (!iso) return "—";
+    const date = new Date(iso);
+    if (Number.isNaN(date.getTime())) return iso;
+    return date.toLocaleString();
+  }
+
+  async function api(path, options) {
+    const opts = options || {};
+    const headers = Object.assign({
+      "Accept": "application/json",
+      "X-Requested-With": "fetch",
+    }, opts.headers || {});
+    if (opts.body) headers["Content-Type"] = "application/json";
+    if (window.__deviceFp) headers["X-Device-Fingerprint"] = window.__deviceFp;
+    const response = await fetch(path, {
+      method: opts.method || "GET",
+      headers: headers,
+      body: opts.body ? JSON.stringify(opts.body) : undefined,
+      credentials: "same-origin",
+    });
+    let payload = {};
+    try { payload = await response.json(); } catch (err) { payload = {}; }
+    return { response: response, payload: payload };
+  }
+
+  const page = document.body.getAttribute("data-page");
+
+  ensureFingerprint().catch(function () { /* cookie fallback still works after the next load */ });
+
+  if (page === "login") {
+    document.querySelectorAll(".cred").forEach(function (button) {
+      button.addEventListener("click", function () {
+        document.getElementById("username").value = button.getAttribute("data-user");
+        document.getElementById("password").value = button.getAttribute("data-pass");
+      });
+    });
+    const form = document.getElementById("login-form");
+    form.addEventListener("submit", async function (event) {
+      event.preventDefault();
+      const error = document.getElementById("login-error");
+      error.hidden = true;
+      try {
+        const fp = window.__deviceFp || await ensureFingerprint();
+        const result = await api("/api/login", {
+          method: "POST",
+          body: {
+            username: document.getElementById("username").value,
+            password: document.getElementById("password").value,
+            fingerprint: fp,
+            next: form.querySelector("[name=next]").value,
+          },
+        });
+        if (!result.response.ok) {
+          error.textContent = result.payload.message || "Sign in failed";
+          error.hidden = false;
+          return;
+        }
+        window.location.href = result.payload.redirect || "/dashboard";
+      } catch (err) {
+        error.textContent = "Could not reach the server.";
+        error.hidden = false;
+      }
+    });
+  }
+
+  if (page === "dashboard") {
+    const button = document.getElementById("recheck");
+    button.addEventListener("click", async function () {
+      const note = document.getElementById("recheck-note");
+      const result = await api("/api/dashboard");
+      const payload = result.payload;
+      if (payload.decision === "REVOKE" || result.response.status === 403) {
+        note.textContent = payload.message || "Session revoked.";
+        window.setTimeout(function () { window.location.href = "/"; }, 900);
+        return;
+      }
+      if (payload.decision === "STEP_UP" || result.response.status === 401) {
+        note.textContent = "Step-up required. Opening the challenge…";
+        window.location.href = "/step-up";
+        return;
+      }
+      if (!result.response.ok) {
+        note.textContent = payload.message || "Recheck failed.";
+        return;
+      }
+      const score = payload.risk_score;
+      const decision = payload.decision;
+      document.getElementById("score-num").textContent = score;
+      document.getElementById("score-decision").textContent = decision;
+      document.getElementById("formula").textContent = "Base " + payload.base_score + " + penalties " + payload.penalties;
+      const gauge = document.getElementById("gauge");
+      gauge.style.setProperty("--p", score);
+      gauge.className = "gauge tone-" + (decision === "ALLOW" ? "allow" : decision === "STEP_UP" ? "step" : "revoke");
+      const signals = payload.signals || {};
+      const fpText = signals.fp_match == null ? "missing" : signals.fp_match ? "matches" : "changed";
+      document.getElementById("checks").innerHTML = [
+        "<li class='" + (signals.ip_match ? "ok" : "bad") + "'>IP " + (signals.ip_match ? "matches" : "changed") + "</li>",
+        "<li class='" + (signals.ua_match ? "ok" : "bad") + "'>User-Agent " + (signals.ua_match ? "matches" : "changed") + "</li>",
+        "<li class='" + (signals.fp_match ? "ok" : "bad") + "'>Fingerprint " + fpText + "</li>",
+        "<li class='" + ((signals.gap_ms == null || signals.gap_ms >= 300) ? "ok" : "bad") + "'>" +
+          (signals.first_request ? "First request — burst penalty skipped" : "Interval " + (signals.gap_ms == null ? "n/a" : signals.gap_ms + " ms")) +
+          "</li>",
+      ].join("");
+      const reasons = payload.reasons && payload.reasons.length ? payload.reasons.join(", ") : "Context matches the login baseline.";
+      document.getElementById("reasons").innerHTML = "<span>" + escapeHtml(reasons) + "</span>";
+      note.textContent = "Rescored just now: " + decision + " " + score + ".";
+    });
+  }
+
+  if (page === "stepup") {
+    const copy = document.getElementById("copy-otp");
+    if (copy) {
+      copy.addEventListener("click", async function () {
+        const code = document.getElementById("demo-otp").textContent.trim();
+        try {
+          await navigator.clipboard.writeText(code);
+          copy.textContent = "Copied";
+        } catch (err) {
+          copy.textContent = code;
+        }
+      });
+    }
+    const form = document.getElementById("otp-form");
+    form.addEventListener("submit", async function (event) {
+      event.preventDefault();
+      const error = document.getElementById("otp-error");
+      error.hidden = true;
+      const result = await api("/api/step-up/verify", {
+        method: "POST",
+        body: { otp: document.getElementById("otp").value.trim() },
+      });
+      if (result.response.ok) {
+        window.location.href = result.payload.redirect || "/dashboard";
+        return;
+      }
+      if (result.payload.decision === "REVOKE") {
+        window.location.href = "/";
+        return;
+      }
+      error.textContent = result.payload.message || "Verification failed";
+      error.hidden = false;
+    });
+  }
+
+  if (page === "admin") {
+    let timer = null;
+    function tag(decision) {
+      const kind = String(decision || "").toLowerCase();
+      return "<span class='tag tag-" + escapeHtml(kind) + "'>" + escapeHtml(decision || "—") + "</span>";
+    }
+    async function refresh() {
+      const note = document.getElementById("admin-note");
+      const result = await api("/api/admin/overview");
+      if (result.response.status === 401 || result.response.status === 403) {
+        note.textContent = result.payload.message || "Session is no longer active.";
+        window.clearInterval(timer);
+        return;
+      }
+      if (!result.response.ok) {
+        note.textContent = "Could not load telemetry.";
+        return;
+      }
+      const stats = result.payload.stats || {};
+      const cards = document.querySelectorAll("#stats strong");
+      cards[0].textContent = stats.active_sessions ?? "—";
+      cards[1].textContent = stats.revoked_sessions ?? "—";
+      cards[2].textContent = stats.step_ups ?? "—";
+      cards[3].textContent = stats.avg_score == null ? "—" : stats.avg_score;
+      const sessions = result.payload.sessions || [];
+      document.getElementById("sessions").innerHTML = sessions.map(function (row) {
+        const state = row.revoked ? "revoked" : row.pending_step_up ? "step-up" : "active";
+        const button = row.revoked
+          ? "<button class='btn ghost' type='button' disabled>Revoked</button>"
+          : "<button class='btn danger' type='button' data-revoke='" + row.id + "'>Revoke</button>";
+        return "<tr><td class='mono'>" + row.id + (row.current ? " · you" : "") + "</td><td>" +
+          escapeHtml(row.username) + "</td><td class='mono'>" + escapeHtml(row.ip) + "</td><td class='mono'>" +
+          escapeHtml(row.last_score == null ? "—" : row.last_score) + "</td><td>" + escapeHtml(state) +
+          "</td><td>" + button + "</td></tr>";
+      }).join("") || "<tr><td colspan='6'>No sessions yet.</td></tr>";
+      const rows = result.payload.telemetry || [];
+      document.getElementById("telemetry").innerHTML = rows.map(function (row) {
+        const ua = row.user_agent || "";
+        const shortUa = ua.length > 42 ? ua.slice(0, 42) + "…" : ua;
+        return "<tr><td class='mono'>" + escapeHtml(localTime(row.created_at)) + "</td><td>" +
+          escapeHtml(row.username) + "</td><td class='mono'>" + escapeHtml(row.ip) + "</td><td class='clip' title='" +
+          escapeHtml(ua) + "'>" + escapeHtml(shortUa) + "</td><td>" + escapeHtml(row.fingerprint_match) +
+          "</td><td class='mono'>" + escapeHtml(row.risk_score == null ? "—" : row.risk_score) + "</td><td>" +
+          tag(row.decision) + "</td></tr>";
+      }).join("") || "<tr><td colspan='7'>No requests yet.</td></tr>";
+      note.textContent = "Updated " + new Date().toLocaleTimeString() + ". Your own poll is in the log.";
+    }
+    document.getElementById("sessions").addEventListener("click", async function (event) {
+      const button = event.target.closest("[data-revoke]");
+      if (!button) return;
+      if (!window.confirm("Revoke session #" + button.getAttribute("data-revoke") + "?")) return;
+      button.disabled = true;
+      await api("/api/admin/sessions/" + button.getAttribute("data-revoke") + "/revoke", { method: "POST" });
+      refresh();
+    });
+    document.getElementById("refresh-now").addEventListener("click", refresh);
+    refresh();
+    timer = window.setInterval(refresh, 3000);
+  }
+})();
