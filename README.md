@@ -83,7 +83,7 @@ The forest never sees IP, User-Agent, or fingerprint flags. Those columns would 
 | 6 or more scored requests in 15 seconds | +42 |
 | 8 or more scored requests in 15 seconds | +80, instead of the +42 |
 
-The rate rule is what catches a scrape from a high-latency link. A 1 second round trip never produces a 300 ms server-side gap, but eight requests inside fifteen seconds still revokes. The count is the higher of the local SQLite rows and a Vercel Runtime Cache window keyed by the JWT id, so a cold start or a second instance sees the same rate. The admin console polls every 5 seconds, which stays at about four requests in that window and in the allow band. A single fast click stays in allow, because the base is capped at 30 and the short-interval penalty is only 8. The first scored request of a session never takes the burst or rate penalties.
+The rate rule is what catches a scrape from a high-latency link. A 1 second round trip never produces a 300 ms server-side gap, but eight requests inside fifteen seconds still revokes. The count is the higher of the local SQLite rows and a Runtime Cache window keyed by the JWT id. The admin console polls every 5 seconds, which stays at about four requests in that window and in the allow band. A single fast click stays in allow, because the base is capped at 30 and the short-interval penalty is only 8. The first scored request of a session never takes the burst or rate penalties. On this Flask deployment the platform did not inject `RUNTIME_CACHE_ENDPOINT` (`/api/health` reports `rate_cache: memory`), so the window that caught the live scrape was the instance SQLite file. A cold start clears `/tmp` and that window starts over. The cache client is still used when the runtime provides the endpoint.
 
 One changed signal lands in the step-up band. Two or three changed signals land in revoke.
 
@@ -137,7 +137,21 @@ Burst scraping          16    31   45.0   100  REVOKE
 After OTP rebind        1     9    9.0    9    ALLOW
 ```
 
-The priming request before the burst was ALLOW 5. Inside the concurrent wave, four requests stayed ALLOW at 31–32 (a fast gap, but not yet a scrape), and the fifth scored 100 REVOKE. Later calls were HTTP 403 with no new score because the session was already dead. The burst average counts only responses that still carried a score. Normal browsing stayed at 5, 6 and 6.
+The priming request before the burst was ALLOW 5. Inside the concurrent wave, four requests stayed ALLOW at 31–32, and the fifth scored 100 REVOKE. Later calls were HTTP 403 with no new score because the session was already dead. The burst average counts only responses that still carried a score. Normal browsing stayed at 5, 6 and 6.
+
+Live `https://session-hijack-detector-two.vercel.app` with the concurrent simulator:
+
+```
+Scenario                Reqs  Min  Avg    Max  Outcome
+----------------------  ----  ---  -----  ---  -------
+Legit login + browsing  3     5    5.7    6    ALLOW
+Mild UA change          1     48   48.0   48   STEP_UP
+Stolen JWT replay       1     100  100.0  100  REVOKE
+Burst scraping          16    9    46.9   100  REVOKE
+After OTP rebind        1     8    8.0    8    ALLOW
+```
+
+A separate slow-link probe against that URL, one request every 1.1 seconds, stayed ALLOW for the first five (scores 5, 7, 7, 10, 11), stepped up at six and seven (52 and 53, `elevated_rate`), and revoked at eight (91, `request_rate`). That is the case a 1 second round trip was missing.
 
 ## Live demo
 

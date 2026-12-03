@@ -38,7 +38,7 @@ def _client():
         if _cache_ready:
             return _cache
         try:
-            from vercel.functions import RuntimeCache
+            from vercel.cache import RuntimeCache
 
             _cache = RuntimeCache(namespace="aegis-ca")
         except Exception:
