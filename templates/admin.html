@@ -1,14 +1,19 @@
 {% extends "base.html" %}
 {% block page_id %}admin{% endblock %}
-{% block title %}Admin{% endblock %}
+{% block title %}{{ 'Telemetry' if view == 'telemetry' else 'Sessions' }}{% endblock %}
 {% block main %}
-<section class="page-head">
+<section class="page-head" id="admin-root" data-view="{{ view }}">
   <div>
     <p class="kicker"><span class="live-dot"></span> Live</p>
-    <h1>Admin</h1>
+    <h1>{{ 'Live Telemetry' if view == 'telemetry' else 'SOC Security Monitor' }}</h1>
   </div>
   <button class="btn ghost" id="refresh-now" type="button">Refresh</button>
 </section>
+<nav class="subnav" aria-label="Admin">
+  <a href="/admin/sessions" class="{{ 'on' if view != 'telemetry' else '' }}">Sessions</a>
+  <a href="/admin/telemetry" class="{{ 'on' if view == 'telemetry' else '' }}">Telemetry</a>
+</nav>
+{% if view != 'telemetry' %}
 <section class="stats" id="stats">
   <article class="card stat"><p>Active</p><strong>—</strong></article>
   <article class="card stat"><p>Revoked</p><strong>—</strong></article>
@@ -16,30 +21,61 @@
   <article class="card stat"><p>Avg score</p><strong>—</strong></article>
 </section>
 <section class="card">
-  <h2>Sessions</h2>
+  <div class="filters">
+    <label>User <input id="filter-user" type="search" placeholder="username" autocomplete="off"></label>
+  </div>
   <div class="table-wrap">
-    <table>
+    <table class="dense">
       <thead>
         <tr>
-          <th>ID</th><th>User</th><th>IP</th><th>Score</th><th>State</th><th></th>
+          <th>User</th>
+          <th>Status</th>
+          <th>Active</th>
+          <th>Action</th>
+          <th>Session</th>
+          <th>Baseline IP</th>
+          <th>Fingerprint</th>
+          <th>Seen</th>
         </tr>
       </thead>
-      <tbody id="sessions"><tr class="loading"><td colspan="6">Loading</td></tr></tbody>
+      <tbody id="sessions"><tr class="loading"><td colspan="8">Loading</td></tr></tbody>
     </table>
   </div>
 </section>
+{% else %}
 <section class="card">
-  <h2>Log</h2>
+  <div class="filters">
+    <label>User <input id="filter-user" type="search" placeholder="username" autocomplete="off"></label>
+    <label>Decision
+      <select id="filter-decision">
+        <option value="">All</option>
+        <option value="ALLOW">ALLOW</option>
+        <option value="STEP_UP">STEP_UP</option>
+        <option value="REVOKE">REVOKE</option>
+      </select>
+    </label>
+  </div>
   <div class="table-wrap">
-    <table>
+    <table class="dense">
       <thead>
         <tr>
-          <th>Time</th><th>User</th><th>IP</th><th>Agent</th><th>Fingerprint</th><th>Score</th><th>Decision</th>
+          <th>Time UTC</th>
+          <th>User</th>
+          <th>Score</th>
+          <th>Decision</th>
+          <th>Interval</th>
+          <th>IP drift</th>
+          <th>UA drift</th>
+          <th>FP drift</th>
+          <th>Endpoint</th>
+          <th>IP</th>
         </tr>
       </thead>
-      <tbody id="telemetry"><tr class="loading"><td colspan="7">Loading</td></tr></tbody>
+      <tbody id="telemetry"><tr class="loading"><td colspan="10">Loading</td></tr></tbody>
     </table>
   </div>
+  <p class="fine bands">0–39 ALLOW · 40–74 STEP_UP · 75–100 REVOKE</p>
 </section>
+{% endif %}
 <p id="admin-note" class="fine" role="status"></p>
 {% endblock %}

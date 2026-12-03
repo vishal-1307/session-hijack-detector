@@ -4,11 +4,12 @@
 {% block main %}
 <section class="narrow card">
   <p class="kicker">Revoked</p>
-  <h1>Session ended</h1>
+  <h1>Session revoked</h1>
+  <p>This session was revoked. Sign in again to continue.</p>
   {% if result %}
     <p class="amount amount-sm">{{ result.score }}</p>
-    <p class="tag-row"><span class="tag tag-revoke">Revoke</span></p>
+    <p class="tag-row"><span class="tag tag-revoke">REVOKE</span></p>
   {% endif %}
-  <a class="btn primary" href="/login">Sign in</a>
+  <a class="btn primary" href="/login?revoked=1">Sign in</a>
 </section>
 {% endblock %}

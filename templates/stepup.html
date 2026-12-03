@@ -18,15 +18,11 @@
       {% endfor %}
     </ul>
   {% endif %}
-  {% if demo_otp_exposed and otp %}
-    <div class="otp-box">
-      <p class="kicker">Code</p>
-      <p class="otp" id="demo-otp">{{ otp }}</p>
-      <button class="btn ghost" type="button" id="copy-otp">Copy</button>
-    </div>
-  {% else %}
-    <p class="alert">Code is in the server log.</p>
-  {% endif %}
+  <div class="otp-box">
+    <p class="kicker">Demo OTP</p>
+    <p class="otp" id="demo-otp">{{ otp }}</p>
+    <button class="btn ghost" type="button" id="copy-otp">Copy</button>
+  </div>
   {% if error %}
     <p class="alert" role="alert">{{ error }}</p>
   {% endif %}

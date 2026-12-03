@@ -238,6 +238,84 @@ def clear_auth_cookie(response):
     return response
 
 
+def _match_bit(current: str | None, baseline: str | None) -> int:
+    return 1 if (current or "") == (baseline or "") else 0
+
+
+def _fp_bit(current: str | None, baseline: str | None) -> int | None:
+    if not current:
+        return None
+    return 1 if current == (baseline or "") else 0
+
+
+def _drift_flag(match) -> int | None:
+    if match is None:
+        return None
+    return 0 if int(match) == 1 else 1
+
+
+def aligned_decision(score, stored: str | None = None) -> str:
+    """A stored label never outranks the score band."""
+    if score is None:
+        return stored or "REVOKE"
+    return risk_engine.decision_for(int(score))
+
+
+def present_event(row: dict) -> dict:
+    score = row.get("risk_score")
+    gap = row.get("gap_ms")
+    return {
+        "id": row.get("id"),
+        "created_at": row.get("created_at"),
+        "username": row.get("username") or "",
+        "endpoint": row.get("endpoint") or "—",
+        "ip": row.get("ip") or "—",
+        "user_agent": row.get("user_agent") or "",
+        "ip_drift": _drift_flag(row.get("ip_match")),
+        "ua_drift": _drift_flag(row.get("ua_match")),
+        "fp_drift": _drift_flag(row.get("fp_match")),
+        "interval_s": None if gap is None else round(int(gap) / 1000, 3),
+        "gap_ms": gap,
+        "risk_score": score,
+        "decision": aligned_decision(score, row.get("decision")),
+        "reasons": row.get("reasons") or "",
+        "fingerprint_match": (
+            "missing" if row.get("fp_match") is None else "match" if int(row.get("fp_match")) == 1 else "mismatch"
+        ),
+    }
+
+
+def present_session(row: dict, current_id: int | None) -> dict:
+    revoked = bool(int(row.get("revoked") or 0))
+    score = row.get("last_score")
+    if revoked:
+        status = "REVOKE"
+    else:
+        status = aligned_decision(score, "ALLOW")
+    token = row.get("jti") or str(row["id"])
+    fingerprint = row.get("baseline_fp") or ""
+    return {
+        "id": row["id"],
+        "session_uid": token[:8],
+        "username": row["username"],
+        "role": row["role"],
+        "display_name": row["display_name"],
+        "ip": row["baseline_ip"],
+        "user_agent": row["baseline_ua"],
+        "fingerprint": fingerprint[:12],
+        "created_at": row["created_at"],
+        "last_seen": row["last_seen"],
+        "revoked": revoked,
+        "pending_step_up": bool(row["pending_step_up"]),
+        "request_count": row["request_count"],
+        "last_score": score,
+        "last_decision": status,
+        "status": status,
+        "active": not revoked,
+        "current": row["id"] == current_id,
+    }
+
+
 def home_for(role: str) -> str:
     return "/admin" if role == "admin" else "/dashboard"
 
@@ -391,6 +469,9 @@ def assess_session(session: dict) -> risk_engine.ScoreResult:
         ua=ua,
         fp=fp,
         fp_match=None if result.fp_match is None else int(bool(result.fp_match)),
+        ip_match=int(bool(result.ip_match)),
+        ua_match=int(bool(result.ua_match)),
+        endpoint=request.path,
         gap_ms=result.gap_ms,
         risk_score=result.score,
         base_score=round(result.base, 2),
@@ -444,6 +525,10 @@ def gate():
             ip=client_ip(),
             ua=normalize_ua(request.headers.get("User-Agent")),
             fp=request_fingerprint(),
+            endpoint=request.path,
+            ip_match=_match_bit(client_ip(), g.session.get("baseline_ip")),
+            ua_match=_match_bit(normalize_ua(request.headers.get("User-Agent")), g.session.get("baseline_ua")),
+            fp_match=_fp_bit(request_fingerprint(), g.session.get("baseline_fp")),
         )
         return _revoked_response(already=True)
 
@@ -522,10 +607,14 @@ def login_page():
     auth = resolve_auth()
     if auth and not int(auth["session"].get("revoked") or 0):
         return redirect(home_for(auth["session"]["role"]))
+    notice = ""
+    if request.args.get("revoked"):
+        notice = "This session was revoked. Sign in again."
     return render_template(
         "login.html",
         accounts=config.DEMO_ACCOUNTS,
         next_path=request.args.get("next", ""),
+        error=notice,
     )
 
 
@@ -745,7 +834,7 @@ def model_info():
 @app.get("/dashboard")
 def dashboard():
     account = config.ACCOUNTS.get(g.user["username"], config.DEFAULT_ACCOUNT)
-    history = database.session_telemetry(g.session["id"], limit=6)
+    history = [present_event(row) for row in database.session_telemetry(g.session["id"], limit=8)]
     session_row = database.get_session_by_id(g.session["id"]) or g.session
     return render_template(
         "dashboard.html",
@@ -803,6 +892,37 @@ def api_dashboard():
     )
 
 
+def _otp_current(session: dict) -> bool:
+    code = session.get("otp_code")
+    expires = session.get("otp_expires")
+    if not code or not expires:
+        return False
+    return _parse_iso(expires) >= now_utc()
+
+
+def _issue_otp(session: dict) -> dict:
+    code = f"{secrets.randbelow(900000) + 100000}"
+    expires = (now_utc() + timedelta(minutes=5)).isoformat()
+    database.set_otp(session["id"], code, expires)
+    publish_session(session["id"])
+    fresh = database.get_session_by_id(session["id"]) or session
+    return fresh
+
+
+def _stepup_context(session: dict, error: str | None = None):
+    if not _otp_current(session):
+        session = _issue_otp(session)
+    reasons = [part for part in (session.get("last_reasons") or "").split(",") if part]
+    return render_template(
+        "stepup.html",
+        otp=session.get("otp_code"),
+        score=session.get("last_score"),
+        reasons=reasons,
+        expires=session.get("otp_expires"),
+        error=error,
+    )
+
+
 @app.get("/step-up")
 def step_up_page():
     session = database.get_session_by_id(g.session["id"])
@@ -810,14 +930,7 @@ def step_up_page():
         return _revoked_response(already=True)
     if not int(session.get("pending_step_up") or 0):
         return redirect(home_for(session["role"]))
-    reasons = [part for part in (session.get("last_reasons") or "").split(",") if part]
-    return render_template(
-        "stepup.html",
-        otp=session.get("otp_code") if config.DEMO_EXPOSE_OTP else None,
-        score=session.get("last_score"),
-        reasons=reasons,
-        expires=session.get("otp_expires"),
-    )
+    return _stepup_context(session)
 
 
 @app.post("/api/step-up/verify")
@@ -825,11 +938,17 @@ def verify_step_up():
     session = database.get_session_by_id(g.session["id"])
     if session is None or int(session.get("revoked") or 0):
         return _revoked_response(already=True)
-    if not int(session.get("pending_step_up") or 0) or not session.get("otp_code"):
+    if not int(session.get("pending_step_up") or 0):
         return json_error(400, error="no_challenge", message="No step-up challenge is waiting")
-    expires = session.get("otp_expires")
-    if expires and _parse_iso(expires) < now_utc():
-        return json_error(400, error="otp_expired", message="That code expired. Open a protected page to get a new one.")
+    if not _otp_current(session):
+        session = _issue_otp(session)
+        message = "That code expired. A new demo code is ready."
+        if wants_json():
+            body = {"ok": False, "error": "otp_expired", "message": message}
+            if config.DEMO_EXPOSE_OTP:
+                body["demo_otp"] = session.get("otp_code")
+            return jsonify(body), 401
+        return _stepup_context(session, error=message), 401
 
     payload = request_payload()
     code = str(payload.get("otp") or "").strip()
@@ -846,15 +965,7 @@ def verify_step_up():
         message = f"Incorrect code. {remaining} attempts left."
         if wants_json():
             return json_error(401, error="otp_incorrect", message=message)
-        reasons = [part for part in (session.get("last_reasons") or "").split(",") if part]
-        return render_template(
-            "stepup.html",
-            otp=session.get("otp_code") if config.DEMO_EXPOSE_OTP else None,
-            score=session.get("last_score"),
-            reasons=reasons,
-            expires=session.get("otp_expires"),
-            error=message,
-        ), 401
+        return _stepup_context(session, error=message), 401
 
     ip = client_ip()
     ua = normalize_ua(request.headers.get("User-Agent"))
@@ -868,63 +979,51 @@ def verify_step_up():
 
 
 @app.get("/admin")
+@app.get("/admin/sessions")
 def admin_page():
-    return render_template("admin.html")
+    return render_template("admin.html", view="sessions")
+
+
+@app.get("/admin/telemetry")
+def admin_telemetry_page():
+    return render_template("admin.html", view="telemetry")
 
 
 @app.get("/api/admin/overview")
 def admin_overview():
     if not wants_json():
         return redirect("/admin")
-    def present_fp(value: str | None, match) -> str:
-        if match is None:
-            return "missing"
-        return "match" if int(match) == 1 else "mismatch"
-
+    user_filter = (request.args.get("user") or "").strip().lower()
+    decision_filter = (request.args.get("decision") or "").strip().upper()
     telemetry = []
-    for row in database.list_telemetry(80):
-        telemetry.append(
-            {
-                "id": row["id"],
-                "created_at": row["created_at"],
-                "username": row["username"],
-                "ip": row["ip"],
-                "user_agent": row["user_agent"],
-                "fingerprint_match": present_fp(row.get("fingerprint"), row.get("fp_match")),
-                "gap_ms": row["gap_ms"],
-                "risk_score": row["risk_score"],
-                "decision": row["decision"],
-                "reasons": row["reasons"] or "",
-            }
-        )
+    for row in database.list_telemetry(160):
+        event = present_event(row)
+        if user_filter and event["username"].lower() != user_filter:
+            continue
+        if decision_filter and event["decision"] != decision_filter:
+            continue
+        telemetry.append(event)
+        if len(telemetry) >= 80:
+            break
     sessions = []
-    for row in database.list_sessions(30):
-        fp = row.get("baseline_fp") or ""
-        sessions.append(
-            {
-                "id": row["id"],
-                "username": row["username"],
-                "role": row["role"],
-                "display_name": row["display_name"],
-                "ip": row["baseline_ip"],
-                "user_agent": row["baseline_ua"],
-                "fingerprint": (fp[:12] + "…") if len(fp) > 12 else fp,
-                "created_at": row["created_at"],
-                "last_seen": row["last_seen"],
-                "revoked": bool(row["revoked"]),
-                "pending_step_up": bool(row["pending_step_up"]),
-                "request_count": row["request_count"],
-                "last_score": row["last_score"],
-                "last_decision": row["last_decision"],
-                "current": row["id"] == g.session["id"],
-            }
-        )
+    for row in database.list_sessions(60):
+        item = present_session(row, g.session["id"])
+        if user_filter and item["username"].lower() != user_filter:
+            continue
+        if decision_filter and item["status"] != decision_filter:
+            continue
+        sessions.append(item)
     return jsonify(
         {
             "ok": True,
             "stats": database.stats(),
             "sessions": sessions,
             "telemetry": telemetry,
+            "bands": {
+                "ALLOW": f"0-{risk_engine.ALLOW_BELOW - 1}",
+                "STEP_UP": f"{risk_engine.ALLOW_BELOW}-{risk_engine.REVOKE_AT - 1}",
+                "REVOKE": f"{risk_engine.REVOKE_AT}-100",
+            },
             **g.risk.as_dict(),
         }
     )
