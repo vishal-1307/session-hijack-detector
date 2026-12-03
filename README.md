@@ -161,7 +161,19 @@ After OTP rebind        1     9    9.0    9    ALLOW
 
 The burst average is over the responses that still carried a score. Requests 14 and 15 are HTTP 403 with no new score, because the session was already dead. The same code was also exercised in Chromium: signing in as `karan` and loading the dashboard scored **5 ALLOW**, one Recheck scored **4 ALLOW**, and a window resize did not leave the allow band (recheck scores 10 and 8).
 
-A second machine can differ by a point. The seed, the tree count, and the penalties are fixed; the tier boundaries have room around 40 and 75.
+The same script against the live deployment, `https://session-hijack-detector-two.vercel.app`, printed:
+
+```
+Scenario                Reqs  Min  Avg    Max  Outcome
+----------------------  ----  ---  -----  ---  -------
+Legit login + browsing  3     4    5.0    6    ALLOW
+Mild UA change          1     48   48.0   48   STEP_UP
+Stolen JWT replay       1     100  100.0  100  REVOKE
+Burst scraping          15    5    53.2   100  REVOKE
+After OTP rebind        1     8    8.0    8    ALLOW
+```
+
+Legitimate requests were 5, then 6, then 4. The stolen replay was HTTP 403 at 100. The burst revoked on request 13 at 100, and the rebound browse was 8. A point of difference from the laptop run is the timing feature moving inside the allow or step-up band. The tier did not change.
 
 ## Live demo
 
