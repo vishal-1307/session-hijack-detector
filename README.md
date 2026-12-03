@@ -151,7 +151,7 @@ Burst scraping          16    9    46.9   100  REVOKE
 After OTP rebind        1     8    8.0    8    ALLOW
 ```
 
-A separate slow-link probe against that URL, one request every 1.1 seconds, stayed ALLOW for the first five (scores 5, 7, 7, 10, 11), stepped up at six and seven (52 and 53, `elevated_rate`), and revoked at eight (91, `request_rate`). That is the case a 1 second round trip was missing.
+A separate slow-link probe against the final production deploy, one request every 1.1 seconds, stayed ALLOW for the first five (scores 5, 6, 8, 10, 10), stepped up at six and seven (both 53, `elevated_rate`), and revoked at eight (91, `request_rate`). That is the case a 1 second round trip was missing.
 
 ## Live demo
 
