@@ -21,40 +21,40 @@ DEMO_ACCOUNTS = (
         "username": "karan",
         "password": "Password@123",
         "role": "user",
-        "display_name": "Karan Mehta",
+        "display_name": "User",
     },
     {
         "username": "admin",
         "password": "Admin@123",
         "role": "admin",
-        "display_name": "SOC Admin",
+        "display_name": "Admin",
     },
 )
 
 # Fictional balances for the dashboard. Not a real ledger.
 ACCOUNTS = {
     "karan": {
-        "holder": "Karan Mehta",
+        "holder": "Account",
         "account": "XXXX XX4419",
-        "ifsc": "LPU0000441",
+        "ifsc": "DEMO000441",
         "balance": "₹2,48,930.75",
-        "branch": "Phagwara Campus",
+        "branch": "Main",
         "transactions": (
-            ("UPI · Campus canteen", "− ₹186.00", "Today, 09:14"),
-            ("NEFT · Scholarship credit", "+ ₹18,000.00", "Yesterday"),
-            ("Card · IEEE student chapter", "− ₹1,450.00", "Monday"),
-            ("UPI · Hostel mess", "− ₹2,400.00", "Monday"),
+            ("UPI · Canteen", "− ₹186.00", "Today, 09:14"),
+            ("NEFT · Credit", "+ ₹18,000.00", "Yesterday"),
+            ("Card · Membership", "− ₹1,450.00", "Monday"),
+            ("UPI · Mess", "− ₹2,400.00", "Monday"),
         ),
     },
     "admin": {
-        "holder": "SOC Admin",
+        "holder": "Admin",
         "account": "XXXX XX9001",
-        "ifsc": "LPU0000900",
+        "ifsc": "DEMO000900",
         "balance": "₹50,000.00",
-        "branch": "Security operations",
+        "branch": "Main",
         "transactions": (
-            ("Internal · Honeypot top-up", "− ₹500.00", "Today, 08:02"),
-            ("Salary · Lab stipend", "+ ₹12,000.00", "Last Friday"),
+            ("Transfer · Top-up", "− ₹500.00", "Today, 08:02"),
+            ("Credit · Stipend", "+ ₹12,000.00", "Last Friday"),
         ),
     },
 }

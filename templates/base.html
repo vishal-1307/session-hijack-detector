@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>{% block title %}Aegis{% endblock %} · Session Hijack Detector</title>
-  <meta name="description" content="Context-aware adaptive authentication and session hijack detector.">
+  <title>{% block title %}Aegis{% endblock %} · Session shield</title>
+  <meta name="description" content="Session risk check for signed-in requests.">
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/static/style.css">
 </head>
@@ -12,17 +12,17 @@
   <div class="ambient" aria-hidden="true"></div>
   <div class="shell">
     <header class="topbar">
-      <a class="brand" href="/">
+      <a class="brand" href="{{ '/dashboard' if current_user else '/' }}">
         <span class="mark" aria-hidden="true"></span>
         <span>
           <strong>Aegis</strong>
-          <small>Context-aware session shield</small>
+          <small>Session shield</small>
         </span>
       </a>
       <nav class="topnav">
         {% if current_user %}
           <span class="who">
-            <span class="who-name">{{ current_user.display_name }}</span>
+            <span class="who-name">{{ current_user.username }}</span>
             <span class="pill">{{ current_user.role }}</span>
           </span>
           {% if current_user.role == 'admin' %}
@@ -40,10 +40,6 @@
     <main>
       {% block main %}{% endblock %}
     </main>
-    <footer class="foot">
-      <span>Vishal Thakur · BCA Cybersecurity · Lovely Professional University</span>
-      <span class="bands">0–39 Allow · 40–74 Step-up · 75–100 Revoke</span>
-    </footer>
   </div>
   <script src="/static/app.js"></script>
 </body>

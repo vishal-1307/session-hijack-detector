@@ -1,0 +1,15 @@
+{% extends "base.html" %}
+{% block page_id %}endpoint{% endblock %}
+{% block title %}{{ title }}{% endblock %}
+{% block main %}
+<section class="narrow card">
+  <p class="kicker">API</p>
+  <h1>{{ title }}</h1>
+  <ul class="endpoint-list">
+    {% for label, value in fields %}
+      <li><span>{{ label }}</span><strong class="mono">{{ value }}</strong></li>
+    {% endfor %}
+  </ul>
+  <a class="btn primary" href="/">Sign in</a>
+</section>
+{% endblock %}

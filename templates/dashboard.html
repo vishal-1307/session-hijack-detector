@@ -5,22 +5,50 @@
 {% set tone = 'allow' if risk.decision == 'ALLOW' else ('step' if risk.decision == 'STEP_UP' else 'revoke') %}
 <section class="page-head">
   <div>
-    <p class="kicker">Protected account</p>
-    <h1>{{ account.holder }}</h1>
-    <p class="muted">This page was scored before it rendered. A normal browser, one device, stays in the allow band.</p>
+    <p class="kicker">Account</p>
+    <h1 class="amount">{{ account.balance }}</h1>
+    <p class="muted mono">{{ account.account }}</p>
   </div>
-  <button class="btn primary" id="recheck" type="button">Recheck session</button>
+  <button class="btn primary" id="recheck" type="button">Recheck</button>
 </section>
 <section class="dash">
-  <article class="card balance">
-    <p class="kicker">Available balance</p>
-    <p class="amount">{{ account.balance }}</p>
-    <dl class="meta">
-      <div><dt>Account</dt><dd>{{ account.account }}</dd></div>
-      <div><dt>IFSC</dt><dd>{{ account.ifsc }}</dd></div>
-      <div><dt>Branch</dt><dd>{{ account.branch }}</dd></div>
-    </dl>
-    <h2>Recent activity</h2>
+  <article class="card risk-card">
+    <div class="score-head">
+      <p class="kicker">Risk</p>
+      <span class="tag tag-{{ risk.decision|lower }}" id="score-decision">{{ risk.decision }}</span>
+    </div>
+    <p class="score-num" id="score-num">{{ risk.score }}</p>
+    <div class="meter tone-{{ tone }}" id="meter">
+      <span id="meter-fill" style="width: {{ risk.score }}%"></span>
+    </div>
+    <p class="meter-scale"><span>0</span><span>40</span><span>75</span><span>100</span></p>
+    <p class="formula" id="formula">Base {{ '%.1f'|format(risk.base) }} + {{ risk.penalties }}</p>
+    <ul class="checks" id="checks">
+      <li class="{{ 'ok' if risk.ip_match else 'bad' }}">IP {{ 'match' if risk.ip_match else 'changed' }}</li>
+      <li class="{{ 'ok' if risk.ua_match else 'bad' }}">Agent {{ 'match' if risk.ua_match else 'changed' }}</li>
+      <li class="{{ 'ok' if risk.fp_match else 'bad' }}">
+        Fingerprint
+        {% if risk.fp_match is none %}missing{% elif risk.fp_match %}match{% else %}changed{% endif %}
+      </li>
+      <li class="{{ 'ok' if risk.is_first or risk.gap_ms is none or risk.gap_ms >= 300 else 'bad' }}">
+        {% if risk.is_first %}First request
+        {% elif risk.gap_ms is none %}No interval
+        {% else %}{{ risk.gap_ms }} ms{% endif %}
+      </li>
+    </ul>
+    <div class="reasons" id="reasons">
+      {% if risk.reasons %}
+        {% for code in risk.reasons %}
+          <span>{{ reason_text.get(code, code) }}</span>
+        {% endfor %}
+      {% else %}
+        <span>Baseline match</span>
+      {% endif %}
+    </div>
+    <p id="recheck-note" class="fine" role="status"></p>
+  </article>
+  <article class="card">
+    <h2>Activity</h2>
     <ul class="tx">
       {% for desc, amt, when in account.transactions %}
         <li>
@@ -29,57 +57,14 @@
         </li>
       {% endfor %}
     </ul>
-    <p class="fine">Simulated ledger for the demonstration. No payment is processed.</p>
-  </article>
-  <article class="card risk-card">
-    <p class="kicker">This request</p>
-    <div class="gauge-row">
-      <div class="gauge tone-{{ tone }}" id="gauge" style="--p: {{ risk.score }}">
-        <div>
-          <strong id="score-num">{{ risk.score }}</strong>
-          <span id="score-decision">{{ risk.decision }}</span>
-        </div>
-      </div>
-      <div>
-        <p class="formula" id="formula">Base {{ '%.1f'|format(risk.base) }} + penalties {{ risk.penalties }}</p>
-        <ul class="checks" id="checks">
-          <li class="{{ 'ok' if risk.ip_match else 'bad' }}">IP {{ 'matches' if risk.ip_match else 'changed' }}</li>
-          <li class="{{ 'ok' if risk.ua_match else 'bad' }}">User-Agent {{ 'matches' if risk.ua_match else 'changed' }}</li>
-          <li class="{{ 'ok' if risk.fp_match else 'bad' }}">
-            Fingerprint
-            {% if risk.fp_match is none %}missing{% elif risk.fp_match %}matches{% else %}changed{% endif %}
-          </li>
-          <li class="{{ 'ok' if risk.is_first or risk.gap_ms is none or risk.gap_ms >= 300 else 'bad' }}">
-            {% if risk.is_first %}First request — burst penalty skipped
-            {% elif risk.gap_ms is none %}Interval n/a
-            {% else %}Interval {{ risk.gap_ms }} ms{% endif %}
-          </li>
-        </ul>
-      </div>
-    </div>
-    <div class="reasons" id="reasons">
-      {% if risk.reasons %}
-        {% for code in risk.reasons %}
-          <span>{{ reason_text.get(code, code) }}</span>
-        {% endfor %}
-      {% else %}
-        <span>Context matches the login baseline.</span>
-      {% endif %}
-    </div>
-    <dl class="meta tight">
-      <div><dt>Session</dt><dd>#{{ session_row.id }}</dd></div>
-      <div><dt>Requests scored</dt><dd id="req-count">{{ session_row.request_count }}</dd></div>
-      <div><dt>Baseline IP</dt><dd>{{ session_row.baseline_ip }}</dd></div>
-    </dl>
-    <p id="recheck-note" class="fine" role="status"></p>
   </article>
 </section>
 <section class="card">
-  <h2>Score trail</h2>
+  <h2>Trail</h2>
   <div class="table-wrap">
     <table>
       <thead>
-        <tr><th>Time (UTC)</th><th>Score</th><th>Decision</th><th>Gap</th><th>Reasons</th></tr>
+        <tr><th>Time</th><th>Score</th><th>Decision</th><th>Gap</th><th>Reasons</th></tr>
       </thead>
       <tbody id="trail">
         {% for row in history %}
@@ -88,10 +73,10 @@
             <td class="mono">{{ row.risk_score if row.risk_score is not none else '—' }}</td>
             <td><span class="tag tag-{{ row.decision|lower }}">{{ row.decision }}</span></td>
             <td class="mono">{{ row.gap_ms if row.gap_ms is not none else '—' }}</td>
-            <td>{{ row.reasons or '—' }}</td>
+            <td class="clip" title="{{ row.reasons or '' }}">{{ row.reasons or '—' }}</td>
           </tr>
         {% else %}
-          <tr><td colspan="5">No scored requests yet.</td></tr>
+          <tr class="empty"><td colspan="5">No requests yet</td></tr>
         {% endfor %}
       </tbody>
     </table>

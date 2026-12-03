@@ -196,12 +196,16 @@
       }
       const score = payload.risk_score;
       const decision = payload.decision;
+      const tone = decision === "ALLOW" ? "allow" : decision === "STEP_UP" ? "step" : "revoke";
       document.getElementById("score-num").textContent = score;
-      document.getElementById("score-decision").textContent = decision;
-      document.getElementById("formula").textContent = "Base " + payload.base_score + " + penalties " + payload.penalties;
-      const gauge = document.getElementById("gauge");
-      gauge.style.setProperty("--p", score);
-      gauge.className = "gauge tone-" + (decision === "ALLOW" ? "allow" : decision === "STEP_UP" ? "step" : "revoke");
+      const badge = document.getElementById("score-decision");
+      badge.textContent = decision === "STEP_UP" ? "Step-up" : decision === "REVOKE" ? "Revoke" : "Allow";
+      badge.className = "tag tag-" + String(decision || "").toLowerCase();
+      document.getElementById("formula").textContent = "Base " + payload.base_score + " + " + payload.penalties;
+      const fill = document.getElementById("meter-fill");
+      const meter = document.getElementById("meter");
+      if (fill) fill.style.width = score + "%";
+      if (meter) meter.className = "meter tone-" + tone;
       const signals = payload.signals || {};
       const fpText = signals.fp_match == null ? "missing" : signals.fp_match ? "matches" : "changed";
       document.getElementById("checks").innerHTML = [
@@ -212,7 +216,7 @@
           (signals.first_request ? "First request — burst penalty skipped" : "Interval " + (signals.gap_ms == null ? "n/a" : signals.gap_ms + " ms")) +
           "</li>",
       ].join("");
-      const reasons = payload.reasons && payload.reasons.length ? payload.reasons.join(", ") : "Context matches the login baseline.";
+      const reasons = payload.reasons && payload.reasons.length ? payload.reasons.join(", ") : "Baseline match";
       document.getElementById("reasons").innerHTML = "<span>" + escapeHtml(reasons) + "</span>";
       note.textContent = "Rescored just now: " + decision + " " + score + ".";
     });
@@ -257,7 +261,13 @@
     let timer = null;
     function tag(decision) {
       const kind = String(decision || "").toLowerCase();
-      return "<span class='tag tag-" + escapeHtml(kind) + "'>" + escapeHtml(decision || "—") + "</span>";
+      const label = decision === "STEP_UP" ? "Step-up" : decision === "REVOKE" ? "Revoke" : decision === "ALLOW" ? "Allow" : (decision || "—");
+      return "<span class='tag tag-" + escapeHtml(kind) + "'>" + escapeHtml(label) + "</span>";
+    }
+    function clip(value, limit) {
+      const text = String(value == null || value === "" ? "—" : value);
+      const short = text.length > limit ? text.slice(0, limit) + "…" : text;
+      return "<span class='clip' title='" + escapeHtml(text) + "'>" + escapeHtml(short) + "</span>";
     }
     async function refresh() {
       const note = document.getElementById("admin-note");
@@ -280,25 +290,24 @@
       const sessions = result.payload.sessions || [];
       document.getElementById("sessions").innerHTML = sessions.map(function (row) {
         const state = row.revoked ? "revoked" : row.pending_step_up ? "step-up" : "active";
+        const stateKind = row.revoked ? "revoke" : row.pending_step_up ? "step_up" : "allow";
         const button = row.revoked
           ? "<button class='btn ghost' type='button' disabled>Revoked</button>"
           : "<button class='btn danger' type='button' data-revoke='" + row.id + "'>Revoke</button>";
         return "<tr><td class='mono'>" + row.id + (row.current ? " · you" : "") + "</td><td>" +
-          escapeHtml(row.username) + "</td><td class='mono'>" + escapeHtml(row.ip) + "</td><td class='mono'>" +
-          escapeHtml(row.last_score == null ? "—" : row.last_score) + "</td><td>" + escapeHtml(state) +
-          "</td><td>" + button + "</td></tr>";
-      }).join("") || "<tr><td colspan='6'>No sessions yet.</td></tr>";
+          escapeHtml(row.username) + "</td><td>" + clip(row.ip, 18) + "</td><td class='mono'>" +
+          escapeHtml(row.last_score == null ? "—" : row.last_score) + "</td><td><span class='tag tag-" +
+          stateKind + "'>" + escapeHtml(state) + "</span></td><td>" + button + "</td></tr>";
+      }).join("") || "<tr class='empty'><td colspan='6'>No sessions</td></tr>";
       const rows = result.payload.telemetry || [];
       document.getElementById("telemetry").innerHTML = rows.map(function (row) {
-        const ua = row.user_agent || "";
-        const shortUa = ua.length > 42 ? ua.slice(0, 42) + "…" : ua;
         return "<tr><td class='mono'>" + escapeHtml(localTime(row.created_at)) + "</td><td>" +
-          escapeHtml(row.username) + "</td><td class='mono'>" + escapeHtml(row.ip) + "</td><td class='clip' title='" +
-          escapeHtml(ua) + "'>" + escapeHtml(shortUa) + "</td><td>" + escapeHtml(row.fingerprint_match) +
+          escapeHtml(row.username) + "</td><td>" + clip(row.ip, 18) + "</td><td>" +
+          clip(row.user_agent, 28) + "</td><td>" + clip(row.fingerprint_match, 12) +
           "</td><td class='mono'>" + escapeHtml(row.risk_score == null ? "—" : row.risk_score) + "</td><td>" +
           tag(row.decision) + "</td></tr>";
-      }).join("") || "<tr><td colspan='7'>No requests yet.</td></tr>";
-      note.textContent = "Updated " + new Date().toLocaleTimeString() + ". Your own poll is in the log.";
+      }).join("") || "<tr class='empty'><td colspan='7'>No requests</td></tr>";
+      note.textContent = "Updated " + new Date().toLocaleTimeString();
     }
     document.getElementById("sessions").addEventListener("click", async function (event) {
       const button = event.target.closest("[data-revoke]");
