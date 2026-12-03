@@ -44,6 +44,9 @@ def request(base: str, method: str, path: str, *, token=None, ua=None, ip=None, 
         headers["User-Agent"] = ua
     if ip:
         headers["X-Forwarded-For"] = ip
+        # Vercel replaces X-Forwarded-For with the TCP client. This header is
+        # the address the demo is allowed to move on purpose.
+        headers["X-Simulated-IP"] = ip
     if fp:
         headers["X-Device-Fingerprint"] = fp
     req = urllib.request.Request(base.rstrip("/") + path, data=data, headers=headers, method=method)

@@ -79,6 +79,17 @@ def normalize_fp(value: str | None) -> str:
 
 
 def client_ip() -> str:
+    """Client address for the risk baseline.
+
+    ``X-Simulated-IP`` is how the attack simulator imitates a network change.
+    Hosted platforms such as Vercel replace ``X-Forwarded-For`` with the TCP
+    client, so a script cannot move that value. Set ``ALLOW_SIMULATED_IP=0``
+    to ignore the demo header and keep only the platform address.
+    """
+    if os.environ.get("ALLOW_SIMULATED_IP", "1").strip().lower() not in {"0", "false", "no", "off"}:
+        simulated = (request.headers.get("X-Simulated-IP") or "").split(",")[0].strip()
+        if simulated:
+            return simulated[:64]
     forwarded = request.headers.get("X-Forwarded-For", "")
     if forwarded:
         hop = forwarded.split(",")[0].strip()

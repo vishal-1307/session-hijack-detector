@@ -51,7 +51,7 @@ The JWT carries a `jti`. The session row for that `jti` holds the baseline and c
 
 Signals on each scored request:
 
-- **IP.** Leftmost `X-Forwarded-For` hop, then `X-Real-IP`, then the socket address. Vercel fills `X-Forwarded-For`. The simulator sets it to imitate a second network.
+- **IP.** Leftmost `X-Forwarded-For` hop, then `X-Real-IP`, then the socket address. Vercel fills `X-Forwarded-For` with the TCP client and will not keep a value the client invented. The attack simulator therefore also sends `X-Simulated-IP`, which the app prefers unless `ALLOW_SIMULATED_IP=0`. A normal browser never sends that header, so a real visitor is scored on the platform IP.
 - **User-Agent.** Compared exactly with the login value.
 - **Device fingerprint.** The browser SHA-256-hashes stable properties (user agent, language, color depth, time zone, CPU count, platform, device memory, touch points) and sends `X-Device-Fingerprint`. A `device_fp` cookie is the fallback, so a normal navigation that does not attach the header is not treated as a new device. Window size is not part of the hash: resizing the demo window must not look like a hijack.
 - **Gap.** Seconds since the previous scored request on this session. The first scored request after login uses a neutral gap and is not a burst.
@@ -163,6 +163,18 @@ The burst average is over the responses that still carried a score. Requests 14 
 
 A second machine can differ by a point. The seed, the tree count, and the penalties are fixed; the tier boundaries have room around 40 and 75.
 
+## Live demo
+
+https://session-hijack-detector-two.vercel.app
+
+The project is the Flask preset on Vercel, root directory `.`, Python 3.12. `JWT_SECRET` is set on the project and `DEMO_EXPOSE_OTP` is `1`, so the step-up code is visible. Deployment protection is off. Sign in as `karan` / `Password@123` or `admin` / `Admin@123`.
+
+```bat
+python attack_simulator.py --url https://session-hijack-detector-two.vercel.app
+```
+
+SQLite on this URL lives in `/tmp` on the function instance. A cold start recreates the tables and the two demo users. Data from a previous instance is not kept.
+
 ## Deploy on Vercel
 
 | Setting | Value |
@@ -183,10 +195,11 @@ Environment variables:
 | `DEMO_EXPOSE_OTP` | `1` shows the step-up code on the page and in the logs. `0` hides it. |
 | `DATABASE_URL` | Optional Postgres URL (`postgres://` or `postgresql://`). Omit it and the app uses SQLite. |
 | `JWT_HOURS` | Token lifetime. Default 8. |
+| `ALLOW_SIMULATED_IP` | Default `1`. Set `0` to ignore `X-Simulated-IP` and score only the platform address. |
 
 On Vercel the SQLite file is `/tmp/ca_sentinel.db`. That disk is ephemeral and not shared across every instance. It is enough for a viva: tables and the two demo users are created on cold start. For anything that must survive, set `DATABASE_URL`.
 
-`X-Forwarded-For` is trusted so the simulator can imitate an IP change and so Vercel can pass the client address. A client who can spoof that header can spoof the IP signal. Say that out loud in the viva. In a locked-down deployment only the platform proxy would be trusted.
+`X-Forwarded-For` is how Vercel tells the function the visitor address. `X-Simulated-IP` exists so the attack script can still imitate a second network after the platform has replaced `X-Forwarded-For`. Anyone who can call the demo can set that header while `ALLOW_SIMULATED_IP` is on. Say that in the viva, then show `ALLOW_SIMULATED_IP=0` as the locked-down setting.
 
 ## Project layout
 

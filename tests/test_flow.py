@@ -58,6 +58,20 @@ class FlowTests(unittest.TestCase):
         )
         self.assertEqual(response.status_code, 200, response.get_json())
 
+    def test_simulated_ip_overrides_forwarded_for(self):
+        token = self.login()
+        response = self.client.get(
+            "/api/dashboard",
+            headers={
+                **self.auth_headers(token),
+                "X-Forwarded-For": "198.51.100.20",
+                "X-Simulated-IP": IP,
+            },
+        )
+        body = response.get_json()
+        self.assertEqual(response.status_code, 200, body)
+        self.assertTrue(body["signals"]["ip_match"])
+
     def test_health_and_bad_password(self):
         health = self.client.get("/api/health")
         self.assertEqual(health.status_code, 200)
