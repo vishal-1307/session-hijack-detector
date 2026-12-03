@@ -213,6 +213,44 @@ input:focus, button:focus-visible, a:focus-visible {
   color: #fff;
   margin-top: var(--space-4);
 }
+.nav-cta, .cta-row .btn { margin-top: 0; }
+.field-error { color: var(--revoke); font-size: 13px; margin: 0; }
+.rules { margin: 6px 0 0; padding-left: 18px; color: var(--muted); font-size: 13px; }
+.hero { padding: var(--space-7) var(--space-6); }
+.cta-row { display: flex; gap: var(--space-3); flex-wrap: wrap; }
+.steps, .tiers, .features { display: grid; gap: var(--space-4); }
+.steps { list-style: none; padding: 0; margin: 0; }
+.steps li, .features { align-items: stretch; }
+.steps li {
+  display: grid;
+  grid-template-columns: 36px minmax(0, 1fr);
+  gap: var(--space-3);
+  align-items: center;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  padding: var(--space-4);
+}
+.steps strong {
+  width: 36px;
+  height: 36px;
+  display: grid;
+  place-items: center;
+  border-radius: 10px;
+  background: var(--accent-soft);
+  color: var(--accent-dark);
+}
+.tiers, .features { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.features { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.tier p { margin: 0; font-family: var(--mono); font-size: 13px; }
+.tier h3, .features h3 { margin: 6px 0 0; }
+.features p { margin: 6px 0 0; color: var(--muted); }
+.tier.allow { border-color: var(--allow-line); background: var(--allow-bg); }
+.tier.step { border-color: var(--step-line); background: var(--step-bg); }
+.tier.revoke { border-color: var(--revoke-line); background: var(--revoke-bg); }
+.tier.allow h3 { color: var(--allow); }
+.tier.step h3 { color: var(--step); }
+.tier.revoke h3 { color: var(--revoke); }
 .btn.primary:hover { background: var(--accent-dark); }
 .btn.ghost {
   background: #fff;
@@ -499,10 +537,11 @@ tr.empty td, tr.loading td {
 
 @media (max-width: 900px) {
   .shell { width: min(1120px, calc(100% - 24px)); }
-  .split, .dash, .stats, .step-grid, .gauge-row, .page-head {
+  .split, .dash, .stats, .step-grid, .gauge-row, .page-head, .tiers, .features {
     display: grid;
     grid-template-columns: 1fr;
   }
+  .features { grid-template-columns: 1fr 1fr; }
   .page-head { align-items: stretch; }
   .page-head .btn { width: 100%; }
   .stats { grid-template-columns: 1fr 1fr; }
@@ -513,7 +552,7 @@ tr.empty td, tr.loading td {
   .otp { letter-spacing: 0.08em; font-size: 30px; }
 }
 @media (max-width: 520px) {
-  .cred-grid, .meta, .stats { grid-template-columns: 1fr; }
+  .cred-grid, .meta, .stats, .features { grid-template-columns: 1fr; }
   .signals li { grid-template-columns: 52px minmax(0, 1fr); }
 }
 @media (prefers-reduced-motion: reduce) {

@@ -1,0 +1,47 @@
+{% extends "base.html" %}
+{% block page_id %}signup{% endblock %}
+{% block title %}Sign up{% endblock %}
+{% block main %}
+<section class="auth-wrap">
+  <div class="card auth-card">
+    <p class="kicker">Aegis</p>
+    <h1>Create account</h1>
+    {% if errors.get("form") %}
+      <p class="alert" role="alert">{{ errors.form }}</p>
+    {% endif %}
+    <form id="signup-form" method="post" action="/api/signup" novalidate>
+      <div class="field">
+        <label for="username">Username</label>
+        <input id="username" name="username" autocomplete="username" required value="{{ form.username if form is defined and form else '' }}">
+        {% if errors.get("username") %}<p class="field-error" id="username-error">{{ errors.username }}</p>{% else %}<p class="field-error" id="username-error" hidden></p>{% endif %}
+      </div>
+      <div class="field">
+        <label for="email">Email</label>
+        <input id="email" name="email" type="email" autocomplete="email" value="{{ form.email if form is defined and form else '' }}">
+        {% if errors.get("email") %}<p class="field-error" id="email-error">{{ errors.email }}</p>{% else %}<p class="field-error" id="email-error" hidden></p>{% endif %}
+      </div>
+      <div class="field">
+        <label for="password">Password</label>
+        <input id="password" name="password" type="password" autocomplete="new-password" required>
+        <ul class="rules" id="password-rules">
+          <li>At least 8 characters</li>
+          <li>One letter</li>
+          <li>One number</li>
+        </ul>
+        {% if errors.get("password") %}<p class="field-error" id="password-error">{{ errors.password }}</p>{% else %}<p class="field-error" id="password-error" hidden></p>{% endif %}
+      </div>
+      <div class="field">
+        <label for="confirm">Confirm password</label>
+        <input id="confirm" name="confirm" type="password" autocomplete="new-password" required>
+        {% if errors.get("confirm") %}<p class="field-error" id="confirm-error">{{ errors.confirm }}</p>{% else %}<p class="field-error" id="confirm-error" hidden></p>{% endif %}
+      </div>
+      <button class="btn primary" type="submit">Create account</button>
+      <p id="signup-error" class="alert" hidden></p>
+    </form>
+    <p class="fine"><a href="/login">Already have an account</a></p>
+    {% if ephemeral %}
+      <p class="fine">Accounts on this server last until it restarts.</p>
+    {% endif %}
+  </div>
+</section>
+{% endblock %}

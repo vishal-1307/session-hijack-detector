@@ -31,6 +31,14 @@ DEMO_ACCOUNTS = (
     },
 )
 
+DEFAULT_ACCOUNT = {
+    "holder": "Account",
+    "account": "New",
+    "balance": "₹0.00",
+    "branch": "Main",
+    "transactions": (),
+}
+
 # Fictional balances for the dashboard. Not a real ledger.
 ACCOUNTS = {
     "karan": {

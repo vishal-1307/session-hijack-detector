@@ -173,7 +173,7 @@ The project is the Flask preset on Vercel, root directory `.`, Python 3.12. `JWT
 python attack_simulator.py --url https://session-hijack-detector-two.vercel.app
 ```
 
-SQLite on this URL lives in `/tmp` on the function instance. A cold start recreates the tables and the two demo users. Data from a previous instance is not kept.
+SQLite on this URL lives in `/tmp` on the function instance. A cold start recreates the tables and the demo users, and signed-up accounts on that file disappear with it. Set `DATABASE_URL` to a Postgres connection string to keep accounts across restarts. The sign-up page says so when Postgres is not configured.
 
 ## Deploy on Vercel
 
