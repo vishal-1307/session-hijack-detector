@@ -54,7 +54,7 @@ Signals on each scored request:
 - **IP.** Leftmost `X-Forwarded-For` hop, then `X-Real-IP`, then the socket address. Vercel fills `X-Forwarded-For` with the TCP client and will not keep a value the client invented. The attack simulator therefore also sends `X-Simulated-IP`, which the app prefers unless `ALLOW_SIMULATED_IP=0`. A normal browser never sends that header, so a real visitor is scored on the platform IP.
 - **User-Agent.** Compared exactly with the login value.
 - **Device fingerprint.** The browser SHA-256-hashes stable properties (user agent, language, color depth, time zone, CPU count, platform, device memory, touch points) and sends `X-Device-Fingerprint`. A `device_fp` cookie is the fallback, so a normal navigation that does not attach the header is not treated as a new device. Window size is not part of the hash: resizing the demo window must not look like a hijack.
-- **Gap.** Seconds since the previous scored request on this session. The first scored request after login uses a neutral gap and is not a burst.
+- **Gap and rate.** Seconds since the previous scored request, plus how many scored requests this session made in the last 15 seconds. The first scored request uses a neutral gap and is not a burst. The rate survives a new serverless instance because it is also stored in Vercel Runtime Cache.
 
 ## Risk score
 
@@ -66,7 +66,7 @@ risk = min(100, round(base + penalties))
 
 - 640 active gaps, lognormal with mean 0.7 and sigma 0.45, clipped to 0.75–12 seconds
 - 260 reading pauses, uniform between 5 and 40 seconds
-- features: gap in seconds, `1 / gap`, and how many requests this session made in the last 10 seconds
+- features: gap in seconds, `1 / gap`, and how many requests this session made in the last 15 seconds
 - 160 trees, contamination 0.015
 
 The forest never sees IP, User-Agent, or fingerprint flags. Those columns would be constant in an all-normal training set, so a tree cannot split on them. Context binding is a separate, explicit policy:
@@ -80,8 +80,12 @@ The forest never sees IP, User-Agent, or fingerprint flags. Those columns would 
 | Gap under 300 ms | +8 |
 | 5 or more consecutive fast gaps | +34 more |
 | 12 or more consecutive fast gaps | +70 more, instead of the +34 |
+| 6 or more scored requests in 15 seconds | +42 |
+| 8 or more scored requests in 15 seconds | +80, instead of the +42 |
 
-One changed signal lands in the step-up band. Two or three changed signals land in revoke. A single fast click stays in allow, because the base is capped at 30 and the short-interval penalty is only 8. A sustained scrape crosses step-up and then revoke. The first request of a session never takes the burst penalties.
+The rate rule is what catches a scrape from a high-latency link. A 1 second round trip never produces a 300 ms server-side gap, but eight requests inside fifteen seconds still revokes. The count is the higher of the local SQLite rows and a Vercel Runtime Cache window keyed by the JWT id, so a cold start or a second instance sees the same rate. The admin console polls every 5 seconds, which stays at about four requests in that window and in the allow band. A single fast click stays in allow, because the base is capped at 30 and the short-interval penalty is only 8. The first scored request of a session never takes the burst or rate penalties.
+
+One changed signal lands in the step-up band. Two or three changed signals land in revoke.
 
 | Score | Decision | What the user sees |
 | --- | --- | --- |
@@ -119,35 +123,9 @@ python attack_simulator.py
 
 ## Measured simulator run
 
-Ran on 3 December 2026 against the local server at `http://127.0.0.1:5000`. These are the numbers the script printed, not targets.
+Ran on 3 December 2026. The burst scenario sends the scrape as concurrent requests, so a slow round trip cannot stretch the server-side gaps. These are the numbers the script printed.
 
-```
-[1] Legitimate login and normal browsing
-  login                        HTTP 200 OK       score —       88.2 ms
-  browse #1                    HTTP 200 ALLOW    score 5        7.9 ms
-  browse #2                    HTTP 200 ALLOW    score 6        8.3 ms
-  browse #3                    HTTP 200 ALLOW    score 6        6.3 ms
-
-[2] Mild context change (User-Agent only)
-  changed user-agent           HTTP 401 STEP_UP  score 49       7.4 ms  ua_changed
-
-[3] Stolen JWT (different IP, User-Agent, and fingerprint)
-  replay from other context    HTTP 403 REVOKE   score 100      7.8 ms  ip_changed,ua_changed,fingerprint_changed
-
-[4] Burst scraping (same context, no delay)
-  burst #1                     HTTP 200 ALLOW    score 5        6.7 ms
-  burst #2 to #5               HTTP 200 ALLOW    score 31-32    short_interval
-  burst #6 to #12              HTTP 401 STEP_UP  score 66       burst_pattern
-  burst #13                    HTTP 403 REVOKE   score 100      sustained_burst
-  burst #14 and #15            HTTP 403 REVOKE   score —        session already revoked
-
-[5] Step-up OTP rebinds the new context
-  mild drift                   HTTP 401 STEP_UP  score 46       ua_changed
-  submit otp                   HTTP 200
-  browse after rebind          HTTP 200 ALLOW    score 9
-```
-
-Summary table printed by `attack_simulator.py`:
+Local `http://127.0.0.1:5000`:
 
 ```
 Scenario                Reqs  Min  Avg    Max  Outcome
@@ -155,25 +133,11 @@ Scenario                Reqs  Min  Avg    Max  Outcome
 Legit login + browsing  3     5    5.7    6    ALLOW
 Mild UA change          1     49   49.0   49   STEP_UP
 Stolen JWT replay       1     100  100.0  100  REVOKE
-Burst scraping          15    5    53.2   100  REVOKE
+Burst scraping          16    31   45.0   100  REVOKE
 After OTP rebind        1     9    9.0    9    ALLOW
 ```
 
-The burst average is over the responses that still carried a score. Requests 14 and 15 are HTTP 403 with no new score, because the session was already dead. The same code was also exercised in Chromium: signing in as `karan` and loading the dashboard scored **5 ALLOW**, one Recheck scored **4 ALLOW**, and a window resize did not leave the allow band (recheck scores 10 and 8).
-
-The same script against the live deployment, `https://session-hijack-detector-two.vercel.app`, printed:
-
-```
-Scenario                Reqs  Min  Avg    Max  Outcome
-----------------------  ----  ---  -----  ---  -------
-Legit login + browsing  3     4    5.0    6    ALLOW
-Mild UA change          1     48   48.0   48   STEP_UP
-Stolen JWT replay       1     100  100.0  100  REVOKE
-Burst scraping          15    5    53.2   100  REVOKE
-After OTP rebind        1     8    8.0    8    ALLOW
-```
-
-Legitimate requests were 5, then 6, then 4. The stolen replay was HTTP 403 at 100. The burst revoked on request 13 at 100, and the rebound browse was 8. A point of difference from the laptop run is the timing feature moving inside the allow or step-up band. The tier did not change.
+The priming request before the burst was ALLOW 5. Inside the concurrent wave, four requests stayed ALLOW at 31–32 (a fast gap, but not yet a scrape), and the fifth scored 100 REVOKE. Later calls were HTTP 403 with no new score because the session was already dead. The burst average counts only responses that still carried a score. Normal browsing stayed at 5, 6 and 6.
 
 ## Live demo
 

@@ -164,6 +164,26 @@ class FlowTests(unittest.TestCase):
         rebound = self.dash(customer, ua=UA_OTHER)
         self.assertEqual(rebound.get_json()["decision"], "ALLOW")
 
+    def test_shared_rate_window_accumulates(self):
+        import shared_state
+
+        total = 0
+        now = time.time()
+        for offset in range(8):
+            total = shared_state.observe_rate("rate-window-test", now + offset)
+        self.assertGreaterEqual(total, 8)
+
+    def test_one_second_gaps_still_revoke(self):
+        token = self.login(ua="SlowLink/1.0", ip="10.8.8.8", fp="e" * 64)
+        decisions = []
+        for _ in range(9):
+            if decisions:
+                time.sleep(0.9)
+            response = self.dash(token, ua="SlowLink/1.0", ip="10.8.8.8", fp="e" * 64)
+            decisions.append(response.get_json().get("decision"))
+        self.assertEqual(decisions[0], "ALLOW")
+        self.assertIn("REVOKE", decisions)
+
     def test_burst_eventually_revokes(self):
         token = self.login(ua="BurstBrowser/1.0", ip="10.9.9.9", fp="d" * 64)
         decisions = []

@@ -313,6 +313,107 @@ def get_session_by_jti(jti: str) -> dict | None:
     return query_one("SELECT * FROM sessions WHERE jti = ?", (jti,))
 
 
+def ensure_session_from_snapshot(snap: dict) -> dict | None:
+    """Copy a shared-cache session onto this instance's SQLite file.
+
+    A cold start has an empty /tmp database. The snapshot lets that
+    instance keep scoring the same JWT instead of treating it as unknown.
+    """
+    jti = snap.get("jti")
+    username = snap.get("username")
+    if not jti or not username:
+        return None
+    user = get_user(str(username))
+    if user is None:
+        return None
+    existing = get_session_by_jti(str(jti))
+    if existing is None:
+        session_id = _insert(
+            """
+            INSERT INTO sessions (
+                user_id, username, role, display_name, jti,
+                baseline_ip, baseline_ua, baseline_fp,
+                created_at, last_seen, revoked, revoke_reason, pending_step_up,
+                otp_code, otp_expires, otp_attempts, request_count, burst_run,
+                last_score, last_base, last_decision, last_reasons
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                user["id"],
+                user["username"],
+                snap.get("role") or user["role"],
+                snap.get("display_name") or user["display_name"],
+                jti,
+                snap.get("baseline_ip") or "",
+                snap.get("baseline_ua") or "",
+                snap.get("baseline_fp") or "",
+                snap.get("created_at") or now_iso(),
+                snap.get("last_seen") or now_iso(),
+                int(snap.get("revoked") or 0),
+                snap.get("revoke_reason"),
+                int(snap.get("pending_step_up") or 0),
+                snap.get("otp_code"),
+                snap.get("otp_expires"),
+                int(snap.get("otp_attempts") or 0),
+                int(snap.get("request_count") or 0),
+                int(snap.get("burst_run") or 0),
+                snap.get("last_score"),
+                snap.get("last_base"),
+                snap.get("last_decision"),
+                snap.get("last_reasons"),
+            ),
+        )
+        return get_session_by_id(session_id)
+
+    snap_seen = snap.get("last_seen") or ""
+    local_seen = existing.get("last_seen") or ""
+    snap_revoked = int(snap.get("revoked") or 0)
+    if snap_revoked and not int(existing.get("revoked") or 0):
+        execute(
+            """
+            UPDATE sessions
+            SET revoked = 1, revoke_reason = ?, pending_step_up = 0,
+                last_decision = 'REVOKE', last_reasons = ?
+            WHERE id = ?
+            """,
+            (snap.get("revoke_reason") or "revoked", snap.get("revoke_reason") or "revoked", existing["id"]),
+        )
+        return get_session_by_id(existing["id"])
+    if snap_seen > local_seen:
+        execute(
+            """
+            UPDATE sessions SET
+                baseline_ip = ?, baseline_ua = ?, baseline_fp = ?,
+                last_seen = ?, revoked = ?, revoke_reason = ?,
+                pending_step_up = ?, otp_code = ?, otp_expires = ?, otp_attempts = ?,
+                request_count = ?, burst_run = ?,
+                last_score = ?, last_base = ?, last_decision = ?, last_reasons = ?
+            WHERE id = ?
+            """,
+            (
+                snap.get("baseline_ip") or existing.get("baseline_ip") or "",
+                snap.get("baseline_ua") or existing.get("baseline_ua") or "",
+                snap.get("baseline_fp") or existing.get("baseline_fp") or "",
+                snap_seen,
+                snap_revoked,
+                snap.get("revoke_reason"),
+                int(snap.get("pending_step_up") or 0),
+                snap.get("otp_code"),
+                snap.get("otp_expires"),
+                int(snap.get("otp_attempts") or 0),
+                int(snap.get("request_count") or 0),
+                int(snap.get("burst_run") or 0),
+                snap.get("last_score"),
+                snap.get("last_base"),
+                snap.get("last_decision"),
+                snap.get("last_reasons"),
+                existing["id"],
+            ),
+        )
+        return get_session_by_id(existing["id"])
+    return existing
+
+
 def get_session_by_id(session_id: int) -> dict | None:
     return query_one("SELECT * FROM sessions WHERE id = ?", (session_id,))
 
