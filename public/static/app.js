@@ -310,6 +310,6 @@
     });
     document.getElementById("refresh-now").addEventListener("click", refresh);
     refresh();
-    timer = window.setInterval(refresh, 3000);
+    timer = window.setInterval(refresh, 5000);
   }
 })();

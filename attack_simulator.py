@@ -17,6 +17,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 DEFAULT_URL = "http://127.0.0.1:5000"
 UA_OK = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 SentinelDemo/1.0"
@@ -204,18 +205,36 @@ def run(base, username, password, pause):
     for reason in ("ip_changed", "ua_changed", "fingerprint_changed"):
         expect(reason in (stolen[1].get("reasons") or []), f"stolen replay missing {reason}")
 
-    print("\n[4] Burst scraping (same context, no delay)")
+    print("\n[4] Burst scraping (concurrent requests, same context)")
     status, payload, elapsed = login(base, UA_OK, IP_OK, FP_OK, username, password)
     line("fresh login", status, payload, elapsed)
     expect(status == 200 and payload.get("token"), "burst login failed")
     burst_token = payload["token"]
-    burst = []
-    for index in range(1, 16):
-        call = dashboard(base, burst_token, UA_OK, IP_OK, FP_OK)
-        burst.append(call)
+    prime = dashboard(base, burst_token, UA_OK, IP_OK, FP_OK)
+    line("priming browse", *prime)
+    expect(prime[1].get("decision") == "ALLOW", "first scored request was penalised")
+    expect(prime[1].get("risk_score") <= 39, "first scored request was not low risk")
+
+    def wave(count: int):
+        calls = []
+        with ThreadPoolExecutor(max_workers=count) as pool:
+            futures = [
+                pool.submit(dashboard, base, burst_token, UA_OK, IP_OK, FP_OK)
+                for _ in range(count)
+            ]
+            for future in as_completed(futures):
+                calls.append(future.result())
+        return calls
+
+    burst = wave(16)
+    for index, call in enumerate(burst, start=1):
         line(f"burst #{index}", *call)
-    expect(burst[0][1].get("decision") == "ALLOW", "first burst request was penalised")
-    expect(burst[0][1].get("risk_score") <= 39, "first burst request was not low risk")
+    if not any(call[1].get("decision") == "REVOKE" for call in burst):
+        # A second wave still counts: the rate window is shared across instances.
+        follow = wave(12)
+        for index, call in enumerate(follow, start=len(burst) + 1):
+            line(f"burst #{index}", *call)
+        burst.extend(follow)
     expect(any(call[1].get("decision") == "REVOKE" for call in burst), "burst never reached REVOKE")
     expect(max(call[1].get("risk_score") or 0 for call in burst) >= 75, "burst max score below 75")
 

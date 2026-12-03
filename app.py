@@ -29,6 +29,7 @@ from werkzeug.security import check_password_hash, generate_password_hash
 import config
 import database
 import risk_engine
+import shared_state
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("aegis")
@@ -157,10 +158,24 @@ def resolve_auth() -> dict | None:
         payload = jwt.decode(token, config.JWT_SECRET, algorithms=["HS256"])
     except jwt.PyJWTError:
         return None
-    session = database.get_session_by_jti(payload.get("jti", ""))
+    jti = payload.get("jti", "")
+    session = database.get_session_by_jti(jti)
+    snap = shared_state.load_session(jti)
+    if session is None and snap:
+        session = database.ensure_session_from_snapshot(snap)
+    elif session is not None and snap and int(snap.get("revoked") or 0) and not int(session.get("revoked") or 0):
+        session = database.ensure_session_from_snapshot(snap)
     if not session or session["username"] != payload.get("sub"):
         return None
     return {"session": session, "payload": payload}
+
+
+def publish_session(session_id: int | None) -> None:
+    if not session_id:
+        return
+    fresh = database.get_session_by_id(session_id)
+    if fresh:
+        shared_state.save_session(fresh)
 
 
 def issue_token(session: dict) -> str:
@@ -328,8 +343,10 @@ def assess_session(session: dict) -> risk_engine.ScoreResult:
     else:
         fp_match = fp == baseline_fp
 
-    since = (now_utc() - timedelta(seconds=10)).isoformat()
-    recent = database.recent_telemetry_count(session["id"], since) + 1
+    since = (now_utc() - timedelta(seconds=risk_engine.RATE_WINDOW_SECONDS)).isoformat()
+    local_recent = database.recent_telemetry_count(session["id"], since) + 1
+    shared_recent = shared_state.observe_rate(session["jti"])
+    recent = max(local_recent, shared_recent)
     result = risk_engine.score_request(
         ip_match=ip == (session.get("baseline_ip") or ""),
         ua_match=ua == (session.get("baseline_ua") or ""),
@@ -380,6 +397,7 @@ def assess_session(session: dict) -> risk_engine.ScoreResult:
     )
     if lazy_bind:
         session["baseline_fp"] = baseline_fp
+    publish_session(session["id"])
     g.seen_fp = fp
     g.fresh_otp = otp_code if decision == "STEP_UP" else None
     return result
@@ -531,6 +549,7 @@ def login():
         ua=ua,
         fp=fp,
     )
+    shared_state.save_session(session)
     token = issue_token(session)
     destination = safe_next(payload.get("next"), session["role"])
     body = {
@@ -555,6 +574,7 @@ def logout():
     session = getattr(g, "session", None)
     if session and not int(session.get("revoked") or 0):
         database.revoke_session(session["id"], "logout")
+        publish_session(session["id"])
     if wants_json():
         response = jsonify({"ok": True})
     else:
@@ -572,6 +592,7 @@ def health():
             "database": "postgres" if database.using_postgres() else "sqlite",
             "users": database.user_count(),
             "model": True,
+            "rate_cache": shared_state.backend_name(),
         }
     )
 
@@ -673,6 +694,7 @@ def verify_step_up():
         attempts = int(session.get("otp_attempts") or 0) + 1
         lockout = attempts >= 5
         database.mark_otp_failure(session["id"], attempts, revoke=lockout)
+        publish_session(session["id"])
         if lockout:
             if wants_json():
                 return json_error(403, decision="REVOKE", error="otp_failed", message="Too many incorrect codes. Session revoked.")
@@ -695,6 +717,7 @@ def verify_step_up():
     ua = normalize_ua(request.headers.get("User-Agent"))
     fp = request_fingerprint() or session.get("baseline_fp") or ""
     database.complete_step_up(session, ip=ip, ua=ua, fp=fp)
+    publish_session(session["id"])
     destination = home_for(session["role"])
     if wants_json():
         return jsonify({"ok": True, "decision": "ALLOW", "redirect": destination, "message": "Context rebound to this device"})
@@ -770,6 +793,7 @@ def admin_revoke(session_id: int):
     if int(target.get("revoked") or 0):
         return jsonify({"ok": True, "already": True})
     database.revoke_session(session_id, "admin_revoke")
+    publish_session(session_id)
     log.info("Admin %s revoked session %s (%s)", g.user["username"], session_id, target["username"])
     return jsonify({"ok": True, "revoked": session_id})
 

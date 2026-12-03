@@ -26,10 +26,17 @@ PENALTY_FP_MISSING = 4
 PENALTY_SHORT = 8
 PENALTY_BURST = 34
 PENALTY_SUSTAINED = 70
+PENALTY_ELEVATED_RATE = 42
+PENALTY_REQUEST_RATE = 80
 
 FAST_GAP_SECONDS = 0.30
 BURST_RUN_STEP = 5
 BURST_RUN_REVOKE = 12
+# A human or the admin poll stays under this. A scrape does not, even when
+# every round trip takes more than a second.
+RATE_WINDOW_SECONDS = 15
+RATE_STEP_AT = 6
+RATE_REVOKE_AT = 8
 BASE_CAP = 30.0
 NEUTRAL_GAP = 2.0
 BEHAVIORAL_REASON_AT = 22.0
@@ -182,6 +189,14 @@ def score_request(
         elif effective_burst >= BURST_RUN_STEP:
             add("burst_pattern", PENALTY_BURST)
 
+    # Rate is counted by the caller over RATE_WINDOW_SECONDS, including this
+    # request. Sub-second gaps are not required: ten requests in fifteen
+    # seconds is a scrape whether or not the client is far away.
+    if not is_first and recent_count >= RATE_REVOKE_AT:
+        add("request_rate", PENALTY_REQUEST_RATE)
+    elif not is_first and recent_count >= RATE_STEP_AT:
+        add("elevated_rate", PENALTY_ELEVATED_RATE)
+
     if base >= BEHAVIORAL_REASON_AT:
         reasons.append("behavioral_anomaly")
 
@@ -215,6 +230,9 @@ def public_info() -> dict:
         "base_cap": BASE_CAP,
         "neutral_gap_seconds": NEUTRAL_GAP,
         "fast_gap_seconds": FAST_GAP_SECONDS,
+        "rate_window_seconds": RATE_WINDOW_SECONDS,
+        "rate_step_at": RATE_STEP_AT,
+        "rate_revoke_at": RATE_REVOKE_AT,
         "tiers": {
             "ALLOW": f"0-{ALLOW_BELOW - 1}",
             "STEP_UP": f"{ALLOW_BELOW}-{REVOKE_AT - 1}",
@@ -228,6 +246,8 @@ def public_info() -> dict:
             "short_interval": PENALTY_SHORT,
             "burst_pattern": PENALTY_BURST,
             "sustained_burst": PENALTY_SUSTAINED,
+            "elevated_rate": PENALTY_ELEVATED_RATE,
+            "request_rate": PENALTY_REQUEST_RATE,
         },
         "burst_run_step": BURST_RUN_STEP,
         "burst_run_revoke": BURST_RUN_REVOKE,
@@ -242,6 +262,8 @@ REASON_TEXT = {
     "short_interval": "Request followed the previous one too quickly",
     "burst_pattern": "Several requests arrived in a tight burst",
     "sustained_burst": "Sustained high-speed request burst",
+    "elevated_rate": "Too many requests in a short window",
+    "request_rate": "Request rate matches automated scraping",
     "behavioral_anomaly": "Request timing is outside the normal browsing model",
     "session_revoked": "Session was already revoked",
 }

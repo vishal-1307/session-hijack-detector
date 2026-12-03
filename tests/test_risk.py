@@ -51,8 +51,24 @@ class RiskPolicyTests(unittest.TestCase):
         self.assertGreaterEqual(result.score, 75)
         self.assertEqual(result.score, 100)
 
+    def test_one_second_gaps_revoke_on_rate(self):
+        result = self.score(gap_seconds=1.2, burst_run=0, recent_count=8)
+        self.assertEqual(result.decision, "REVOKE")
+        self.assertGreaterEqual(result.score, 75)
+        self.assertIn("request_rate", result.reasons)
+
+    def test_elevated_rate_steps_up_without_a_fast_gap(self):
+        result = self.score(gap_seconds=1.5, burst_run=0, recent_count=6)
+        self.assertEqual(result.decision, "STEP_UP")
+        self.assertIn("elevated_rate", result.reasons)
+
+    def test_admin_poll_cadence_stays_allow(self):
+        result = self.score(gap_seconds=5.0, burst_run=0, recent_count=4)
+        self.assertEqual(result.decision, "ALLOW")
+        self.assertLessEqual(result.score, 39)
+
     def test_burst_progression(self):
-        early = self.score(gap_seconds=0.02, burst_run=5, recent_count=8)
+        early = self.score(gap_seconds=0.02, burst_run=5, recent_count=5)
         late = self.score(gap_seconds=0.02, burst_run=12, recent_count=14)
         self.assertEqual(early.decision, "STEP_UP")
         self.assertEqual(late.decision, "REVOKE")
