@@ -79,6 +79,65 @@ class FlowTests(unittest.TestCase):
         bad = self.client.post("/api/login", json={"username": "karan", "password": "nope"})
         self.assertEqual(bad.status_code, 401)
 
+    def test_signup_login_and_access_control(self):
+        created = self.client.post(
+            "/api/signup",
+            json={
+                "username": "nova_user",
+                "email": "nova@example.com",
+                "password": "River99stone",
+                "confirm": "River99stone",
+                "fingerprint": FP,
+            },
+            headers={"User-Agent": UA, "X-Forwarded-For": IP, "Accept": "application/json"},
+        )
+        self.assertEqual(created.status_code, 200, created.get_json())
+        token = created.get_json()["token"]
+        dashboard = self.dash(token)
+        self.assertEqual(dashboard.status_code, 200, dashboard.get_json())
+        self.assertEqual(dashboard.get_json()["decision"], "ALLOW")
+        self.assertEqual(dashboard.get_json()["user"]["username"], "nova_user")
+        self.assertEqual(self.client.get("/admin", headers=self.auth_headers(token)).status_code, 403)
+        self.assertEqual(
+            self.client.get("/api/admin/overview", headers=self.auth_headers(token)).status_code,
+            403,
+        )
+        duplicate = self.client.post(
+            "/api/signup",
+            json={
+                "username": "nova_user",
+                "password": "River99stone",
+                "confirm": "River99stone",
+                "fingerprint": FP,
+            },
+            headers={"Accept": "application/json"},
+        )
+        self.assertEqual(duplicate.status_code, 400)
+        self.assertEqual(duplicate.get_json()["fields"]["username"], "That username is taken")
+        weak = self.client.post(
+            "/api/signup",
+            json={"username": "other_user", "password": "short", "confirm": "short"},
+            headers={"Accept": "application/json"},
+        )
+        self.assertEqual(weak.status_code, 400)
+        self.assertIn("password", weak.get_json()["fields"])
+        mismatch = self.client.post(
+            "/api/signup",
+            json={"username": "other_user", "password": "River99stone", "confirm": "River99stoneX"},
+            headers={"Accept": "application/json"},
+        )
+        self.assertEqual(mismatch.status_code, 400)
+        self.assertIn("confirm", mismatch.get_json()["fields"])
+
+    def test_browser_dashboard_redirects_to_login(self):
+        response = self.client.get("/dashboard", headers={"Accept": "text/html"})
+        self.assertEqual(response.status_code, 302)
+        self.assertTrue(response.headers["Location"].startswith("/login"))
+        landing = self.client.get("/")
+        self.assertEqual(landing.status_code, 200)
+        self.assertIn("Sign up", landing.get_data(as_text=True))
+        self.assertNotIn("Vishal", landing.get_data(as_text=True))
+
     def test_browser_form_login_renders_dashboard(self):
         response = self.client.post(
             "/api/login",

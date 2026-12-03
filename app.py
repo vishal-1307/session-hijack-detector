@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import secrets
 import threading
 from datetime import datetime, timedelta, timezone
@@ -43,7 +44,17 @@ app = Flask(
 app.config["SECRET_KEY"] = config.JWT_SECRET
 app.config["JSON_SORT_KEYS"] = False
 
-PUBLIC_PATHS = {"/", "/api/login", "/api/health", "/api/model", "/favicon.svg", "/favicon.ico"}
+PUBLIC_PATHS = {
+    "/",
+    "/login",
+    "/signup",
+    "/api/login",
+    "/api/signup",
+    "/api/health",
+    "/api/model",
+    "/favicon.svg",
+    "/favicon.ico",
+}
 UNSCORED_PATHS = {"/step-up", "/api/step-up/verify", "/api/logout"}
 _ready = False
 _ready_lock = threading.Lock()
@@ -249,7 +260,7 @@ def _unauthenticated():
     if wants_json() or request.path.startswith("/api/"):
         return json_error(401, error="auth_required", message="Sign in required")
     nxt = request.path if request.path.startswith("/") else "/dashboard"
-    return redirect(f"/?next={nxt}")
+    return redirect(f"/login?next={nxt}")
 
 
 def _forbidden_role():
@@ -499,11 +510,92 @@ def favicon_ico():
 
 
 @app.get("/")
+def landing_page():
+    return render_template("landing.html")
+
+
+@app.get("/login")
 def login_page():
     auth = resolve_auth()
     if auth and not int(auth["session"].get("revoked") or 0):
         return redirect(home_for(auth["session"]["role"]))
-    return render_template("login.html", accounts=config.DEMO_ACCOUNTS, next_path=request.args.get("next", ""))
+    return render_template(
+        "login.html",
+        accounts=config.DEMO_ACCOUNTS,
+        next_path=request.args.get("next", ""),
+    )
+
+
+def _password_issues(password: str) -> list[str]:
+    issues = []
+    if len(password) < 8:
+        issues.append("At least 8 characters")
+    if not re.search(r"[A-Za-z]", password):
+        issues.append("One letter")
+    if not re.search(r"\d", password):
+        issues.append("One number")
+    return issues
+
+
+def _clean_email(value: str) -> tuple[str | None, str | None]:
+    email = value.strip().lower()
+    if not email:
+        return None, None
+    if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email):
+        return None, "Enter a valid email or leave it blank"
+    return email, None
+
+
+def _signup_fields(payload) -> tuple[dict | None, dict]:
+    username = str(payload.get("username") or "").strip().lower()
+    email, email_error = _clean_email(str(payload.get("email") or ""))
+    password = str(payload.get("password") or "")
+    confirm = str(payload.get("confirm") or payload.get("password_confirm") or "")
+    errors = {}
+    if not re.fullmatch(r"[a-z0-9_]{3,32}", username):
+        errors["username"] = "3–32 letters, numbers, or underscores"
+    elif database.get_user(username):
+        errors["username"] = "That username is taken"
+    if email_error:
+        errors["email"] = email_error
+    issues = _password_issues(password)
+    if issues:
+        errors["password"] = ". ".join(issues)
+    if password != confirm:
+        errors["confirm"] = "Passwords do not match"
+    if errors:
+        return None, errors
+    return {"username": username, "email": email, "password": password}, errors
+
+
+def _open_session(user: dict, payload):
+    fp = normalize_fp(payload.get("fingerprint")) or request_fingerprint()
+    ua = normalize_ua(request.headers.get("User-Agent"))
+    session = database.create_session(
+        user=user,
+        jti=secrets.token_urlsafe(24),
+        ip=client_ip(),
+        ua=ua,
+        fp=fp,
+    )
+    shared_state.save_session(session)
+    token = issue_token(session)
+    destination = safe_next(payload.get("next"), session["role"])
+    body = {
+        "ok": True,
+        "token": token,
+        "redirect": destination,
+        "user": {
+            "username": session["username"],
+            "role": session["role"],
+            "display_name": session["display_name"],
+        },
+    }
+    if wants_json():
+        response = jsonify(body)
+    else:
+        response = redirect(destination)
+    return set_auth_cookies(response, token, fp)
 
 
 @app.post("/api/login")
@@ -540,33 +632,60 @@ def login():
         ), 401
 
     _clear_login_failures(ip)
-    fp = normalize_fp(payload.get("fingerprint")) or request_fingerprint()
-    ua = normalize_ua(request.headers.get("User-Agent"))
-    session = database.create_session(
-        user=user,
-        jti=secrets.token_urlsafe(24),
-        ip=ip,
-        ua=ua,
-        fp=fp,
-    )
-    shared_state.save_session(session)
-    token = issue_token(session)
-    destination = safe_next(payload.get("next"), session["role"])
-    body = {
-        "ok": True,
-        "token": token,
-        "redirect": destination,
-        "user": {
-            "username": session["username"],
-            "role": session["role"],
-            "display_name": session["display_name"],
-        },
+    return _open_session(user, payload)
+
+
+@app.get("/signup")
+def signup_page():
+    auth = resolve_auth()
+    if auth and not int(auth["session"].get("revoked") or 0):
+        return redirect(home_for(auth["session"]["role"]))
+    return render_template("signup.html", errors={}, ephemeral=not database.using_postgres())
+
+
+@app.post("/api/signup")
+def signup():
+    payload = request_payload()
+    ip = client_ip()
+    if _login_blocked(ip):
+        message = "Too many attempts. Wait a few minutes."
+        if wants_json():
+            return json_error(429, error="rate_limited", message=message)
+        return render_template("signup.html", errors={"form": message}, ephemeral=not database.using_postgres()), 429
+    account, errors = _signup_fields(payload)
+    shown = {
+        "username": str(payload.get("username") or ""),
+        "email": str(payload.get("email") or ""),
     }
-    if wants_json():
-        response = jsonify(body)
-    else:
-        response = redirect(destination)
-    return set_auth_cookies(response, token, fp)
+    if account is None:
+        if wants_json():
+            return json_error(400, error="validation", message="Check the form", fields=errors)
+        return render_template(
+            "signup.html",
+            errors=errors,
+            ephemeral=not database.using_postgres(),
+            form=shown,
+        ), 400
+    try:
+        user = database.create_user(
+            username=account["username"],
+            password_hash=generate_password_hash(account["password"]),
+            email=account["email"],
+            display_name=account["username"],
+        )
+    except Exception as exc:
+        if "unique" not in str(exc).lower():
+            raise
+        errors = {"username": "That username is taken"}
+        if wants_json():
+            return json_error(400, error="validation", message="Check the form", fields=errors)
+        return render_template(
+            "signup.html",
+            errors=errors,
+            ephemeral=not database.using_postgres(),
+            form=shown,
+        ), 400
+    return _open_session(user, payload)
 
 
 @app.post("/api/logout")
@@ -622,7 +741,7 @@ def model_info():
 
 @app.get("/dashboard")
 def dashboard():
-    account = config.ACCOUNTS.get(g.user["username"], config.ACCOUNTS["karan"])
+    account = config.ACCOUNTS.get(g.user["username"], config.DEFAULT_ACCOUNT)
     history = database.session_telemetry(g.session["id"], limit=6)
     session_row = database.get_session_by_id(g.session["id"]) or g.session
     return render_template(
@@ -656,7 +775,7 @@ def me():
 def api_dashboard():
     if not wants_json():
         return redirect("/dashboard")
-    account = config.ACCOUNTS.get(g.user["username"], config.ACCOUNTS["karan"])
+    account = config.ACCOUNTS.get(g.user["username"], config.DEFAULT_ACCOUNT)
     return jsonify(
         {
             "ok": True,

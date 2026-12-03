@@ -1,0 +1,40 @@
+{% extends "base.html" %}
+{% block page_id %}landing{% endblock %}
+{% block title %}Home{% endblock %}
+{% block main %}
+<section class="hero card">
+  <p class="kicker">Aegis</p>
+  <h1>Stop a stolen session before it spends.</h1>
+  <p class="lede">Every request is checked against the device that signed in.</p>
+  <div class="cta-row">
+    <a class="btn primary" href="/signup">Sign up</a>
+    <a class="btn ghost" href="/login">Sign in</a>
+  </div>
+</section>
+<section>
+  <h2>How it works</h2>
+  <ol class="steps">
+    <li><strong>1</strong><span>Fingerprint the device at sign-in.</span></li>
+    <li><strong>2</strong><span>Watch each protected request.</span></li>
+    <li><strong>3</strong><span>Score the risk from context and timing.</span></li>
+    <li><strong>4</strong><span>Allow, step up, or revoke.</span></li>
+  </ol>
+</section>
+<section>
+  <h2>Risk tiers</h2>
+  <div class="tiers">
+    <article class="card tier allow"><p>0–39</p><h3>Allow</h3></article>
+    <article class="card tier step"><p>40–74</p><h3>Step-up</h3></article>
+    <article class="card tier revoke"><p>75–100</p><h3>Revoke</h3></article>
+  </div>
+</section>
+<section>
+  <h2>Features</h2>
+  <div class="features">
+    <article class="card"><h3>Device binding</h3><p>IP, browser, and fingerprint.</p></article>
+    <article class="card"><h3>Live score</h3><p>A number on every request.</p></article>
+    <article class="card"><h3>Step-up</h3><p>A code when context drifts.</p></article>
+    <article class="card"><h3>Revoke</h3><p>Stolen sessions stop immediately.</p></article>
+  </div>
+</section>
+{% endblock %}

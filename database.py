@@ -242,6 +242,17 @@ def init_db() -> None:
         cur = conn.cursor()
         for statement in statements:
             cur.execute(statement)
+    _ensure_email_column()
+
+
+def _ensure_email_column() -> None:
+    if using_postgres():
+        execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS email TEXT")
+        return
+    columns = query_all("PRAGMA table_info(users)")
+    if any(column["name"] == "email" for column in columns):
+        return
+    execute("ALTER TABLE users ADD COLUMN email TEXT")
 
 
 def seed_users(password_hash_for) -> None:
@@ -268,6 +279,17 @@ def seed_users(password_hash_for) -> None:
 
 def get_user(username: str) -> dict | None:
     return query_one("SELECT * FROM users WHERE username = ?", (username,))
+
+
+def create_user(*, username: str, password_hash: str, email: str | None, display_name: str) -> dict:
+    _insert(
+        """
+        INSERT INTO users (username, password_hash, role, display_name, created_at, email)
+        VALUES (?, ?, 'user', ?, ?, ?)
+        """,
+        (username, password_hash, display_name, now_iso(), email),
+    )
+    return get_user(username)
 
 
 def user_count() -> int:

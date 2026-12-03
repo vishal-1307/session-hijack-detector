@@ -174,6 +174,74 @@
     });
   }
 
+  if (page === "signup") {
+    const form = document.getElementById("signup-form");
+    function showError(id, message) {
+      const node = document.getElementById(id);
+      if (!node) return;
+      node.textContent = message || "";
+      node.hidden = !message;
+    }
+    form.addEventListener("submit", async function (event) {
+      event.preventDefault();
+      const username = document.getElementById("username").value.trim();
+      const email = document.getElementById("email").value.trim();
+      const password = document.getElementById("password").value;
+      const confirm = document.getElementById("confirm").value;
+      let invalid = false;
+      showError("username-error", "");
+      showError("email-error", "");
+      showError("password-error", "");
+      showError("confirm-error", "");
+      if (!/^[a-z0-9_]{3,32}$/i.test(username)) {
+        showError("username-error", "3–32 letters, numbers, or underscores");
+        invalid = true;
+      }
+      if (email && !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) {
+        showError("email-error", "Enter a valid email or leave it blank");
+        invalid = true;
+      }
+      const passwordIssues = [];
+      if (password.length < 8) passwordIssues.push("At least 8 characters");
+      if (!/[A-Za-z]/.test(password)) passwordIssues.push("One letter");
+      if (!/\d/.test(password)) passwordIssues.push("One number");
+      if (passwordIssues.length) {
+        showError("password-error", passwordIssues.join(". "));
+        invalid = true;
+      }
+      if (password !== confirm) {
+        showError("confirm-error", "Passwords do not match");
+        invalid = true;
+      }
+      const banner = document.getElementById("signup-error");
+      banner.hidden = true;
+      if (invalid) return;
+      try {
+        const fp = window.__deviceFp || await ensureFingerprint();
+        const result = await api("/api/signup", {
+          method: "POST",
+          body: { username: username, email: email, password: password, confirm: confirm, fingerprint: fp },
+        });
+        if (!result.response.ok) {
+          const fields = result.payload.fields || {};
+          showError("username-error", fields.username || "");
+          showError("email-error", fields.email || "");
+          showError("password-error", fields.password || "");
+          showError("confirm-error", fields.confirm || "");
+          if (!fields.username && !fields.email && !fields.password && !fields.confirm) {
+            banner.textContent = result.payload.message || "Could not create the account";
+            banner.hidden = false;
+          }
+          return;
+        }
+        window.location.href = result.payload.redirect || "/dashboard";
+      } catch (err) {
+        banner.textContent = "Could not reach the server.";
+        banner.hidden = false;
+      }
+    });
+  }
+
   if (page === "dashboard") {
     const button = document.getElementById("recheck");
     button.addEventListener("click", async function () {
@@ -182,7 +250,7 @@
       const payload = result.payload;
       if (payload.decision === "REVOKE" || result.response.status === 403) {
         note.textContent = payload.message || "Session revoked.";
-        window.setTimeout(function () { window.location.href = "/"; }, 900);
+        window.setTimeout(function () { window.location.href = "/login"; }, 900);
         return;
       }
       if (payload.decision === "STEP_UP" || result.response.status === 401) {
@@ -249,7 +317,7 @@
         return;
       }
       if (result.payload.decision === "REVOKE") {
-        window.location.href = "/";
+        window.location.href = "/login";
         return;
       }
       error.textContent = result.payload.message || "Verification failed";
