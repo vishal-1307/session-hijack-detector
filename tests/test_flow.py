@@ -129,6 +129,12 @@ class FlowTests(unittest.TestCase):
         self.assertEqual(mismatch.status_code, 400)
         self.assertIn("confirm", mismatch.get_json()["fields"])
 
+    def test_unknown_page_is_404(self):
+        response = self.client.get("/no-such-page", headers={"Accept": "text/html"})
+        self.assertEqual(response.status_code, 404)
+        self.assertIn("Not found", response.get_data(as_text=True))
+        self.assertIsNone(response.headers.get("Location"))
+
     def test_browser_dashboard_redirects_to_login(self):
         response = self.client.get("/dashboard", headers={"Accept": "text/html"})
         self.assertEqual(response.status_code, 302)

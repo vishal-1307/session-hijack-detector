@@ -3,15 +3,14 @@
 {% block title %}Home{% endblock %}
 {% block main %}
 <section class="hero card">
-  <p class="kicker">Aegis</p>
-  <h1>Stop a stolen session before it spends.</h1>
-  <p class="lede">Every request is checked against the device that signed in.</p>
-  <div class="cta-row">
-    <a class="btn primary" href="/signup">Sign up</a>
-    <a class="btn ghost" href="/login">Sign in</a>
+  <div class="hero-copy">
+    <p class="kicker">Aegis</p>
+    <h1>Stop a stolen session before it spends.</h1>
+    <p class="lede">Every request is checked against the device that signed in.</p>
+    <a class="btn primary" href="/signup">Get started</a>
   </div>
 </section>
-<section>
+<section class="block">
   <h2>How it works</h2>
   <ol class="steps">
     <li><strong>1</strong><span>Fingerprint the device at sign-in.</span></li>
@@ -20,7 +19,7 @@
     <li><strong>4</strong><span>Allow, step up, or revoke.</span></li>
   </ol>
 </section>
-<section>
+<section class="block">
   <h2>Risk tiers</h2>
   <div class="tiers">
     <article class="card tier allow"><p>0–39</p><h3>Allow</h3></article>
@@ -28,7 +27,7 @@
     <article class="card tier revoke"><p>75–100</p><h3>Revoke</h3></article>
   </div>
 </section>
-<section>
+<section class="block">
   <h2>Features</h2>
   <div class="features">
     <article class="card"><h3>Device binding</h3><p>IP, browser, and fingerprint.</p></article>
