@@ -6,6 +6,9 @@
   <title>{% block title %}Aegis{% endblock %} · Session shield</title>
   <meta name="description" content="Session risk check for signed-in requests.">
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="/static/style.css">
 </head>
 <body data-page="{% block page_id %}app{% endblock %}">
@@ -33,7 +36,7 @@
             <button class="btn ghost" type="submit">Logout</button>
           </form>
         {% else %}
-          <a href="/login">Sign in</a>
+          <a class="nav-link" href="/login">Sign in</a>
           <a class="btn primary nav-cta" href="/signup">Sign up</a>
         {% endif %}
       </nav>

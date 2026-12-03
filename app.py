@@ -419,6 +419,9 @@ def gate():
     ensure_ready()
     if request.path.startswith("/static") or request.method == "OPTIONS":
         return None
+    # Unmatched paths should 404 instead of bouncing to the login page.
+    if request.endpoint is None:
+        return None
     if request.path in PUBLIC_PATHS:
         return None
 
