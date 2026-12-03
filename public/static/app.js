@@ -249,8 +249,7 @@
       const result = await api("/api/dashboard");
       const payload = result.payload;
       if (payload.decision === "REVOKE" || result.response.status === 403) {
-        note.textContent = payload.message || "Session revoked.";
-        window.setTimeout(function () { window.location.href = "/login"; }, 900);
+        window.location.href = "/login?revoked=1";
         return;
       }
       if (payload.decision === "STEP_UP" || result.response.status === 401) {
@@ -317,7 +316,7 @@
         return;
       }
       if (result.payload.decision === "REVOKE") {
-        window.location.href = "/login";
+        window.location.href = "/login?revoked=1";
         return;
       }
       error.textContent = result.payload.message || "Verification failed";
@@ -326,67 +325,113 @@
   }
 
   if (page === "admin") {
+    const root = document.getElementById("admin-root");
+    const view = root ? root.getAttribute("data-view") : "sessions";
     let timer = null;
     function tag(decision) {
       const kind = String(decision || "").toLowerCase();
-      const label = decision === "STEP_UP" ? "Step-up" : decision === "REVOKE" ? "Revoke" : decision === "ALLOW" ? "Allow" : (decision || "—");
-      return "<span class='tag tag-" + escapeHtml(kind) + "'>" + escapeHtml(label) + "</span>";
+      return "<span class='tag tag-" + escapeHtml(kind) + "'>" + escapeHtml(decision || "—") + "</span>";
     }
-    function clip(value, limit) {
-      const text = String(value == null || value === "" ? "—" : value);
-      const short = text.length > limit ? text.slice(0, limit) + "…" : text;
-      return "<span class='clip' title='" + escapeHtml(text) + "'>" + escapeHtml(short) + "</span>";
+    function flag(value) {
+      return value == null ? "—" : String(value);
+    }
+    function utcTime(value) {
+      if (!value) return "—";
+      const parsed = new Date(value);
+      if (Number.isNaN(parsed.getTime())) return String(value).slice(11, 19);
+      return parsed.toISOString().slice(11, 19);
+    }
+    function query() {
+      const user = (document.getElementById("filter-user") || {}).value || "";
+      const decision = (document.getElementById("filter-decision") || {}).value || "";
+      const params = new URLSearchParams();
+      if (user.trim()) params.set("user", user.trim());
+      if (decision) params.set("decision", decision);
+      const suffix = params.toString();
+      return "/api/admin/overview" + (suffix ? "?" + suffix : "");
     }
     async function refresh() {
       const note = document.getElementById("admin-note");
-      const result = await api("/api/admin/overview");
+      const result = await api(query());
       if (result.response.status === 401 || result.response.status === 403) {
-        note.textContent = result.payload.message || "Session is no longer active.";
         window.clearInterval(timer);
+        window.location.href = "/login?revoked=1";
         return;
       }
       if (!result.response.ok) {
-        note.textContent = "Could not load telemetry.";
+        note.textContent = "Could not load the monitor.";
         return;
       }
-      const stats = result.payload.stats || {};
       const cards = document.querySelectorAll("#stats strong");
-      cards[0].textContent = stats.active_sessions ?? "—";
-      cards[1].textContent = stats.revoked_sessions ?? "—";
-      cards[2].textContent = stats.step_ups ?? "—";
-      cards[3].textContent = stats.avg_score == null ? "—" : stats.avg_score;
-      const sessions = result.payload.sessions || [];
-      document.getElementById("sessions").innerHTML = sessions.map(function (row) {
-        const state = row.revoked ? "revoked" : row.pending_step_up ? "step-up" : "active";
-        const stateKind = row.revoked ? "revoke" : row.pending_step_up ? "step_up" : "allow";
-        const button = row.revoked
-          ? "<button class='btn ghost' type='button' disabled>Revoked</button>"
-          : "<button class='btn danger' type='button' data-revoke='" + row.id + "'>Revoke</button>";
-        return "<tr><td class='mono'>" + row.id + (row.current ? " · you" : "") + "</td><td>" +
-          escapeHtml(row.username) + "</td><td>" + clip(row.ip, 18) + "</td><td class='mono'>" +
-          escapeHtml(row.last_score == null ? "—" : row.last_score) + "</td><td><span class='tag tag-" +
-          stateKind + "'>" + escapeHtml(state) + "</span></td><td>" + button + "</td></tr>";
-      }).join("") || "<tr class='empty'><td colspan='6'>No sessions</td></tr>";
-      const rows = result.payload.telemetry || [];
-      document.getElementById("telemetry").innerHTML = rows.map(function (row) {
-        return "<tr><td class='mono'>" + escapeHtml(localTime(row.created_at)) + "</td><td>" +
-          escapeHtml(row.username) + "</td><td>" + clip(row.ip, 18) + "</td><td>" +
-          clip(row.user_agent, 28) + "</td><td>" + clip(row.fingerprint_match, 12) +
-          "</td><td class='mono'>" + escapeHtml(row.risk_score == null ? "—" : row.risk_score) + "</td><td>" +
-          tag(row.decision) + "</td></tr>";
-      }).join("") || "<tr class='empty'><td colspan='7'>No requests</td></tr>";
-      note.textContent = "Updated " + new Date().toLocaleTimeString();
+      if (cards.length) {
+        const stats = result.payload.stats || {};
+        cards[0].textContent = stats.active_sessions ?? "—";
+        cards[1].textContent = stats.revoked_sessions ?? "—";
+        cards[2].textContent = stats.step_ups ?? "—";
+        cards[3].textContent = stats.avg_score == null ? "—" : stats.avg_score;
+      }
+      const sessionBody = document.getElementById("sessions");
+      if (sessionBody) {
+        const sessions = result.payload.sessions || [];
+        sessionBody.innerHTML = sessions.map(function (row) {
+          const action = row.active
+            ? "<button class='btn danger' type='button' data-revoke='" + row.id + "'>Revoke</button>"
+            : "<span class='muted'>Terminated</span>";
+          return "<tr><td>" + escapeHtml(row.username) + (row.current ? " · you" : "") + "</td><td>" +
+            tag(row.status) + "</td><td>" + (row.active ? "True" : "False") + "</td><td>" + action +
+            "</td><td class='mono'>" + escapeHtml(row.session_uid) + "</td><td class='mono'>" +
+            escapeHtml(row.ip) + "</td><td class='mono'>" + escapeHtml(row.fingerprint) +
+            "</td><td class='mono'>" + escapeHtml(utcTime(row.last_seen)) + "</td></tr>";
+        }).join("") || "<tr class='empty'><td colspan='8'>No sessions</td></tr>";
+      }
+      const telemetryBody = document.getElementById("telemetry");
+      if (telemetryBody) {
+        const rows = result.payload.telemetry || [];
+        telemetryBody.innerHTML = rows.map(function (row) {
+          const interval = row.interval_s == null ? "—" : row.interval_s;
+          return "<tr><td class='mono'>" + escapeHtml(utcTime(row.created_at)) + "</td><td>" +
+            escapeHtml(row.username) + "</td><td class='mono'>" +
+            escapeHtml(row.risk_score == null ? "—" : row.risk_score) + "</td><td>" +
+            tag(row.decision) + "</td><td class='mono'>" + escapeHtml(interval) +
+            "</td><td class='mono'>" + flag(row.ip_drift) + "</td><td class='mono'>" +
+            flag(row.ua_drift) + "</td><td class='mono'>" + flag(row.fp_drift) +
+            "</td><td class='mono'>" + escapeHtml(row.endpoint) + "</td><td class='mono'>" +
+            escapeHtml(row.ip) + "</td></tr>";
+        }).join("") || "<tr class='empty'><td colspan='10'>No requests</td></tr>";
+      }
+      note.textContent = "Updated " + new Date().toISOString().slice(11, 19) + " UTC";
     }
-    document.getElementById("sessions").addEventListener("click", async function (event) {
-      const button = event.target.closest("[data-revoke]");
-      if (!button) return;
-      if (!window.confirm("Revoke session #" + button.getAttribute("data-revoke") + "?")) return;
-      button.disabled = true;
-      await api("/api/admin/sessions/" + button.getAttribute("data-revoke") + "/revoke", { method: "POST" });
-      refresh();
+    const sessionBody = document.getElementById("sessions");
+    if (sessionBody) {
+      sessionBody.addEventListener("click", async function (event) {
+        const button = event.target.closest("[data-revoke]");
+        if (!button) return;
+        button.disabled = true;
+        const result = await api("/api/admin/sessions/" + button.getAttribute("data-revoke") + "/revoke", { method: "POST" });
+        if (!result.response.ok) {
+          button.disabled = false;
+          document.getElementById("admin-note").textContent = result.payload.message || "Revoke failed.";
+          return;
+        }
+        refresh();
+      });
+    }
+    let filterTimer = null;
+    ["filter-user", "filter-decision"].forEach(function (id) {
+      const field = document.getElementById(id);
+      if (!field) return;
+      field.addEventListener("input", function () {
+        window.clearTimeout(filterTimer);
+        filterTimer = window.setTimeout(refresh, 400);
+      });
+      field.addEventListener("change", function () {
+        window.clearTimeout(filterTimer);
+        filterTimer = window.setTimeout(refresh, 400);
+      });
     });
     document.getElementById("refresh-now").addEventListener("click", refresh);
     refresh();
     timer = window.setInterval(refresh, 5000);
+    void view;
   }
 })();

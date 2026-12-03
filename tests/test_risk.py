@@ -74,6 +74,17 @@ class RiskPolicyTests(unittest.TestCase):
         self.assertEqual(late.decision, "REVOKE")
         self.assertGreaterEqual(late.score, 75)
 
+    def test_decision_follows_score_bands(self):
+        self.assertEqual(risk_engine.decision_for(0), "ALLOW")
+        self.assertEqual(risk_engine.decision_for(39), "ALLOW")
+        self.assertEqual(risk_engine.decision_for(40), "STEP_UP")
+        self.assertEqual(risk_engine.decision_for(74), "STEP_UP")
+        self.assertEqual(risk_engine.decision_for(75), "REVOKE")
+        self.assertEqual(risk_engine.decision_for(100), "REVOKE")
+        for gap in (0.05, 1.5, 8.0):
+            result = self.score(gap_seconds=gap, recent_count=2, burst_run=0)
+            self.assertEqual(result.decision, risk_engine.decision_for(result.score))
+
     def test_missing_fingerprint_is_a_small_penalty(self):
         result = self.score(fp_match=None)
         self.assertEqual(result.decision, "ALLOW")

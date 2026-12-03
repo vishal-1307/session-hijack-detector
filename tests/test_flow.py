@@ -259,5 +259,108 @@ class FlowTests(unittest.TestCase):
         self.assertIn("REVOKE", decisions)
 
 
+    def test_monitor_telemetry_dashboard_and_demo_otp(self):
+        import database
+        import re
+
+        token = self.login(ua="MonitorBrowser/1.0", ip="10.4.4.4", fp="9" * 64)
+        time.sleep(0.4)
+        allowed = self.dash(token, ua="MonitorBrowser/1.0", ip="10.4.4.4", fp="9" * 64)
+        self.assertEqual(allowed.get_json()["decision"], "ALLOW")
+
+        admin = self.login("admin", "Admin@123", ua="AdminBrowser/2.0", ip="10.4.4.5", fp="8" * 64)
+        admin_headers = self.auth_headers(admin, ua="AdminBrowser/2.0", ip="10.4.4.5", fp="8" * 64)
+        overview = self.client.get("/api/admin/overview", headers=admin_headers)
+        self.assertEqual(overview.status_code, 200, overview.get_json())
+        payload = overview.get_json()
+        self.assertTrue(payload["sessions"])
+        self.assertTrue(payload["telemetry"])
+        self.assertTrue(any(row["endpoint"] == "/api/dashboard" for row in payload["telemetry"]))
+        for event in payload["telemetry"]:
+            score = event["risk_score"]
+            if score is None:
+                continue
+            self.assertEqual(event["decision"], appmod.aligned_decision(score, event["decision"]))
+            if score <= 39:
+                self.assertEqual(event["decision"], "ALLOW")
+            elif score <= 74:
+                self.assertEqual(event["decision"], "STEP_UP")
+            else:
+                self.assertEqual(event["decision"], "REVOKE")
+
+        sessions_page = self.client.get("/admin/sessions", headers=admin_headers)
+        self.assertEqual(sessions_page.status_code, 200)
+        self.assertIn("SOC Security Monitor", sessions_page.get_data(as_text=True))
+        self.assertIn("/admin/telemetry", sessions_page.get_data(as_text=True))
+        telemetry_page = self.client.get("/admin/telemetry", headers=admin_headers)
+        self.assertEqual(telemetry_page.status_code, 200)
+        self.assertIn("Live Telemetry", telemetry_page.get_data(as_text=True))
+        self.assertEqual(
+            self.client.get("/admin/telemetry", headers=self.auth_headers(token, ua="MonitorBrowser/1.0", ip="10.4.4.4", fp="9" * 64)).status_code,
+            403,
+        )
+        filtered = self.client.get("/api/admin/overview?user=karan&decision=ALLOW", headers=admin_headers)
+        self.assertEqual(filtered.status_code, 200)
+        for event in filtered.get_json()["telemetry"]:
+            self.assertEqual(event["username"], "karan")
+            self.assertEqual(event["decision"], "ALLOW")
+
+        time.sleep(0.4)
+        html_headers = self.auth_headers(token, ua="MonitorBrowser/1.0", ip="10.4.4.4", fp="9" * 64)
+        html_headers["Accept"] = "text/html"
+        dashboard = self.client.get("/dashboard", headers=html_headers)
+        self.assertEqual(dashboard.status_code, 200, dashboard.get_data(as_text=True)[:300])
+        dashboard_html = dashboard.get_data(as_text=True)
+        self.assertIn("How it works", dashboard_html)
+        self.assertIn("9" * 12, dashboard_html)
+        self.assertIn("0–39 ALLOW", dashboard_html)
+
+        time.sleep(0.4)
+        challenge = self.dash(token, ua=UA_OTHER, ip="10.4.4.4", fp="9" * 64)
+        self.assertEqual(challenge.status_code, 401)
+        self.assertEqual(challenge.get_json()["decision"], "STEP_UP")
+        code = challenge.get_json()["demo_otp"]
+        step_headers = self.auth_headers(token, ua=UA_OTHER, ip="10.4.4.4", fp="9" * 64)
+        step_headers["Accept"] = "text/html"
+        step = self.client.get("/step-up", headers=step_headers)
+        step_html = step.get_data(as_text=True)
+        self.assertEqual(step.status_code, 200)
+        self.assertIn("Demo OTP", step_html)
+        self.assertRegex(step_html, r'id="demo-otp">\d{6}<')
+        self.assertIn(code, step_html)
+        self.assertNotIn(">None<", step_html)
+
+        database.execute(
+            "UPDATE sessions SET otp_code = NULL, otp_expires = NULL WHERE username = ? AND pending_step_up = 1",
+            ("karan",),
+        )
+        regenerated = self.client.get("/step-up", headers=step_headers)
+        regenerated_html = regenerated.get_data(as_text=True)
+        self.assertEqual(regenerated.status_code, 200)
+        self.assertRegex(regenerated_html, r'id="demo-otp">\d{6}<')
+        new_code = re.search(r'id="demo-otp">(\d{6})<', regenerated_html).group(1)
+
+        wrong = self.client.post(
+            "/api/step-up/verify",
+            json={"otp": "000000"},
+            headers=self.auth_headers(token, ua=UA_OTHER, ip="10.4.4.4", fp="9" * 64),
+        )
+        self.assertEqual(wrong.status_code, 401)
+        self.assertIn("Incorrect", wrong.get_json()["message"])
+
+        target = next(row for row in overview.get_json()["sessions"] if row["username"] == "karan" and row["active"])
+        revoked = self.client.post(
+            f"/api/admin/sessions/{target['id']}/revoke",
+            headers=admin_headers,
+        )
+        self.assertEqual(revoked.status_code, 200, revoked.get_json())
+        blocked = self.dash(token, ua="MonitorBrowser/1.0", ip="10.4.4.4", fp="9" * 64)
+        self.assertEqual(blocked.status_code, 403)
+        self.assertEqual(blocked.get_json()["decision"], "REVOKE")
+        notice = appmod.app.test_client().get("/login?revoked=1")
+        self.assertIn("This session was revoked", notice.get_data(as_text=True))
+        self.assertNotEqual(new_code, "000000")
+
+
 if __name__ == "__main__":
     unittest.main()

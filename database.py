@@ -169,7 +169,10 @@ _SQLITE_SCHEMA = (
         risk_score INTEGER,
         base_score REAL,
         decision TEXT NOT NULL,
-        reasons TEXT
+        reasons TEXT,
+        endpoint TEXT,
+        ip_match INTEGER,
+        ua_match INTEGER
     )
     """,
     "CREATE INDEX IF NOT EXISTS idx_telemetry_session_time ON telemetry (session_id, created_at)",
@@ -228,7 +231,10 @@ _POSTGRES_SCHEMA = (
         risk_score INTEGER,
         base_score DOUBLE PRECISION,
         decision TEXT NOT NULL,
-        reasons TEXT
+        reasons TEXT,
+        endpoint TEXT,
+        ip_match INTEGER,
+        ua_match INTEGER
     )
     """,
     "CREATE INDEX IF NOT EXISTS idx_telemetry_session_time ON telemetry (session_id, created_at)",
@@ -243,6 +249,24 @@ def init_db() -> None:
         for statement in statements:
             cur.execute(statement)
     _ensure_email_column()
+    _ensure_telemetry_columns()
+
+
+def _ensure_column(table: str, column: str, column_type: str) -> None:
+    if using_postgres():
+        execute(f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {column} {column_type}")
+        return
+    columns = query_all(f"PRAGMA table_info({table})")
+    if any(item["name"] == column for item in columns):
+        return
+    execute(f"ALTER TABLE {table} ADD COLUMN {column} {column_type}")
+
+
+def _ensure_telemetry_columns() -> None:
+    for column in ("endpoint",):
+        _ensure_column("telemetry", column, "TEXT")
+    for column in ("ip_match", "ua_match"):
+        _ensure_column("telemetry", column, "INTEGER")
 
 
 def _ensure_email_column() -> None:
@@ -473,6 +497,9 @@ def apply_score(
     otp_expires: str | None,
     otp_attempts: int,
     baseline_fp: str,
+    endpoint: str = "",
+    ip_match: int | None = None,
+    ua_match: int | None = None,
 ) -> None:
     with connection() as conn:
         cur = conn.cursor()
@@ -520,9 +547,10 @@ def apply_score(
                 """
                 INSERT INTO telemetry (
                     created_at, session_id, username, ip, user_agent, fingerprint,
-                    fp_match, gap_ms, risk_score, base_score, decision, reasons
+                    fp_match, gap_ms, risk_score, base_score, decision, reasons,
+                    endpoint, ip_match, ua_match
                 )
-                SELECT ?, id, username, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                SELECT ?, id, username, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
                 FROM sessions WHERE id = ?
                 """
             ),
@@ -537,12 +565,25 @@ def apply_score(
                 base_score,
                 decision,
                 reasons,
+                endpoint,
+                ip_match,
+                ua_match,
                 session_id,
             ),
         )
 
 
-def log_revoked_attempt(session: dict, *, ip: str, ua: str, fp: str) -> None:
+def log_revoked_attempt(
+    session: dict,
+    *,
+    ip: str,
+    ua: str,
+    fp: str,
+    endpoint: str = "",
+    ip_match: int | None = None,
+    ua_match: int | None = None,
+    fp_match: int | None = None,
+) -> None:
     seen_at = now_iso()
     with connection() as conn:
         cur = conn.cursor()
@@ -551,11 +592,23 @@ def log_revoked_attempt(session: dict, *, ip: str, ua: str, fp: str) -> None:
                 """
                 INSERT INTO telemetry (
                     created_at, session_id, username, ip, user_agent, fingerprint,
-                    fp_match, gap_ms, risk_score, base_score, decision, reasons
-                ) VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, 'REVOKE', 'session_revoked')
+                    fp_match, gap_ms, risk_score, base_score, decision, reasons,
+                    endpoint, ip_match, ua_match
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, 'REVOKE', 'session_revoked', ?, ?, ?)
                 """
             ),
-            (seen_at, session["id"], session["username"], ip, ua, fp),
+            (
+                seen_at,
+                session["id"],
+                session["username"],
+                ip,
+                ua,
+                fp,
+                fp_match,
+                endpoint,
+                ip_match,
+                ua_match,
+            ),
         )
 
 
@@ -607,12 +660,24 @@ def complete_step_up(session: dict, *, ip: str, ua: str, fp: str) -> None:
                 """
                 INSERT INTO telemetry (
                     created_at, session_id, username, ip, user_agent, fingerprint,
-                    fp_match, gap_ms, risk_score, base_score, decision, reasons
-                ) VALUES (?, ?, ?, ?, ?, ?, 1, NULL, 0, 0, 'ALLOW', 'step_up_passed')
+                    fp_match, gap_ms, risk_score, base_score, decision, reasons,
+                    endpoint, ip_match, ua_match
+                ) VALUES (?, ?, ?, ?, ?, ?, 1, NULL, 0, 0, 'ALLOW', 'step_up_passed', '/api/step-up/verify', 1, 1)
                 """
             ),
             (seen_at, session["id"], session["username"], ip, ua, fp),
         )
+
+
+def set_otp(session_id: int, code: str, expires: str) -> None:
+    execute(
+        """
+        UPDATE sessions
+        SET otp_code = ?, otp_expires = ?, otp_attempts = 0, pending_step_up = 1
+        WHERE id = ?
+        """,
+        (code, expires, session_id),
+    )
 
 
 def revoke_session(session_id: int, reason: str) -> None:
@@ -630,7 +695,7 @@ def revoke_session(session_id: int, reason: str) -> None:
 def list_sessions(limit: int = 30) -> list[dict]:
     return query_all(
         """
-        SELECT id, username, role, display_name, baseline_ip, baseline_ua, baseline_fp,
+        SELECT id, jti, username, role, display_name, baseline_ip, baseline_ua, baseline_fp,
                created_at, last_seen, revoked, revoke_reason, pending_step_up,
                request_count, last_score, last_decision
         FROM sessions
@@ -645,7 +710,7 @@ def list_telemetry(limit: int = 80) -> list[dict]:
     return query_all(
         """
         SELECT id, created_at, username, ip, user_agent, fingerprint, fp_match,
-               gap_ms, risk_score, decision, reasons
+               gap_ms, risk_score, decision, reasons, endpoint, ip_match, ua_match
         FROM telemetry
         ORDER BY id DESC
         LIMIT ?
@@ -657,7 +722,8 @@ def list_telemetry(limit: int = 80) -> list[dict]:
 def session_telemetry(session_id: int, limit: int = 8) -> list[dict]:
     return query_all(
         """
-        SELECT created_at, risk_score, decision, reasons, gap_ms
+        SELECT created_at, username, ip, risk_score, decision, reasons, gap_ms,
+               endpoint, ip_match, ua_match, fp_match
         FROM telemetry
         WHERE session_id = ?
         ORDER BY id DESC

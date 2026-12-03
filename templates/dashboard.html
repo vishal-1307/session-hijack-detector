@@ -3,6 +3,31 @@
 {% block title %}Account{% endblock %}
 {% block main %}
 {% set tone = 'allow' if risk.decision == 'ALLOW' else ('step' if risk.decision == 'STEP_UP' else 'revoke') %}
+<section class="block">
+  <h2>How it works</h2>
+  <ol class="steps live-steps">
+    <li>
+      <strong>1</strong>
+      <span>Fingerprint at sign-in</span>
+      <code>{{ (session_row.baseline_fp or '')[:12] }}</code>
+    </li>
+    <li>
+      <strong>2</strong>
+      <span>Protected requests logged</span>
+      <code>{{ history|length }}</code>
+    </li>
+    <li>
+      <strong>3</strong>
+      <span>Score and timing</span>
+      <code>{{ risk.score }}{% if risk.gap_ms is not none %} · {{ '%.3f'|format(risk.gap_ms / 1000) }}s{% endif %}</code>
+    </li>
+    <li>
+      <strong>4</strong>
+      <span>{{ risk.decision }}</span>
+      <code>0–39 · 40–74 · 75–100</code>
+    </li>
+  </ol>
+</section>
 <section class="page-head">
   <div>
     <p class="kicker">Account</p>
@@ -60,11 +85,31 @@
   </article>
 </section>
 <section class="card">
-  <h2>Trail</h2>
+  <h2>Sign-in baseline</h2>
+  <dl class="meta">
+    <div>
+      <dt>Fingerprint</dt>
+      <dd class="mono" title="{{ session_row.baseline_fp }}">{{ (session_row.baseline_fp or '')[:16] }}</dd>
+    </div>
+    <div>
+      <dt>IP</dt>
+      <dd class="mono">{{ session_row.baseline_ip }}</dd>
+    </div>
+    <div>
+      <dt>Captured</dt>
+      <dd class="mono">{{ session_row.created_at[11:19] }} UTC</dd>
+    </div>
+  </dl>
+</section>
+<section class="card">
+  <h2>Requests</h2>
   <div class="table-wrap">
-    <table class="fit">
+    <table class="dense">
       <thead>
-        <tr><th>Time</th><th>Score</th><th>Decision</th><th>Gap</th><th>Reasons</th></tr>
+        <tr>
+          <th>Time</th><th>Score</th><th>Decision</th><th>Interval</th>
+          <th>IP</th><th>UA</th><th>FP</th><th>Endpoint</th>
+        </tr>
       </thead>
       <tbody id="trail">
         {% for row in history %}
@@ -72,14 +117,18 @@
             <td class="mono">{{ row.created_at[11:19] }}</td>
             <td class="mono">{{ row.risk_score if row.risk_score is not none else '—' }}</td>
             <td><span class="tag tag-{{ row.decision|lower }}">{{ row.decision }}</span></td>
-            <td class="mono">{{ row.gap_ms if row.gap_ms is not none else '—' }}</td>
-            <td class="clip" title="{{ row.reasons or '' }}">{{ row.reasons or '—' }}</td>
+            <td class="mono">{{ row.interval_s if row.interval_s is not none else '—' }}</td>
+            <td class="mono">{{ row.ip_drift if row.ip_drift is not none else '—' }}</td>
+            <td class="mono">{{ row.ua_drift if row.ua_drift is not none else '—' }}</td>
+            <td class="mono">{{ row.fp_drift if row.fp_drift is not none else '—' }}</td>
+            <td class="mono">{{ row.endpoint }}</td>
           </tr>
         {% else %}
-          <tr class="empty"><td colspan="5">No requests yet</td></tr>
+          <tr class="empty"><td colspan="8">No requests yet</td></tr>
         {% endfor %}
       </tbody>
     </table>
   </div>
+  <p class="fine bands">0–39 ALLOW · 40–74 STEP_UP · 75–100 REVOKE</p>
 </section>
 {% endblock %}
