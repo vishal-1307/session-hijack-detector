@@ -4,41 +4,40 @@
 {% block main %}
 <section class="page-head">
   <div>
-    <p class="kicker"><span class="live-dot"></span> Live telemetry</p>
-    <h1>Security operations</h1>
-    <p class="muted">Every scored request lands here. Run <span class="mono">python attack_simulator.py</span> against this host and watch the rows arrive.</p>
+    <p class="kicker"><span class="live-dot"></span> Live</p>
+    <h1>Admin</h1>
   </div>
   <button class="btn ghost" id="refresh-now" type="button">Refresh</button>
 </section>
 <section class="stats" id="stats">
-  <article class="card stat"><p>Active sessions</p><strong>—</strong></article>
+  <article class="card stat"><p>Active</p><strong>—</strong></article>
   <article class="card stat"><p>Revoked</p><strong>—</strong></article>
-  <article class="card stat"><p>Step-up events</p><strong>—</strong></article>
-  <article class="card stat"><p>Average score</p><strong>—</strong></article>
+  <article class="card stat"><p>Step-up</p><strong>—</strong></article>
+  <article class="card stat"><p>Avg score</p><strong>—</strong></article>
 </section>
 <section class="card">
-  <h2>Active and recent sessions</h2>
+  <h2>Sessions</h2>
   <div class="table-wrap">
     <table>
       <thead>
         <tr>
-          <th>ID</th><th>User</th><th>Baseline IP</th><th>Last score</th><th>State</th><th></th>
+          <th>ID</th><th>User</th><th>IP</th><th>Score</th><th>State</th><th></th>
         </tr>
       </thead>
-      <tbody id="sessions"><tr><td colspan="6">Loading…</td></tr></tbody>
+      <tbody id="sessions"><tr class="loading"><td colspan="6">Loading</td></tr></tbody>
     </table>
   </div>
 </section>
 <section class="card">
-  <h2>Request log</h2>
+  <h2>Log</h2>
   <div class="table-wrap">
     <table>
       <thead>
         <tr>
-          <th>Time</th><th>User</th><th>IP</th><th>User-Agent</th><th>Fingerprint</th><th>Score</th><th>Decision</th>
+          <th>Time</th><th>User</th><th>IP</th><th>Agent</th><th>Fingerprint</th><th>Score</th><th>Decision</th>
         </tr>
       </thead>
-      <tbody id="telemetry"><tr><td colspan="7">Loading…</td></tr></tbody>
+      <tbody id="telemetry"><tr class="loading"><td colspan="7">Loading</td></tr></tbody>
     </table>
   </div>
 </section>

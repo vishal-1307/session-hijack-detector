@@ -585,22 +585,39 @@ def logout():
 @app.get("/api/health")
 def health():
     ensure_ready()
-    return jsonify(
-        {
-            "ok": True,
-            "service": "aegis-session-hijack-detector",
-            "database": "postgres" if database.using_postgres() else "sqlite",
-            "users": database.user_count(),
-            "model": True,
-            "rate_cache": shared_state.backend_name(),
-        }
-    )
+    payload = {
+        "ok": True,
+        "service": "aegis-session-hijack-detector",
+        "database": "postgres" if database.using_postgres() else "sqlite",
+        "users": database.user_count(),
+        "model": True,
+        "rate_cache": shared_state.backend_name(),
+    }
+    if not wants_json():
+        return render_template(
+            "endpoint.html",
+            title="Health",
+            fields=(
+                ("Status", "ok" if payload["ok"] else "down"),
+                ("Database", payload["database"]),
+                ("Users", payload["users"]),
+            ),
+        )
+    return jsonify(payload)
 
 
 @app.get("/api/model")
 def model_info():
     ensure_ready()
-    return jsonify({"ok": True, **risk_engine.public_info()})
+    payload = {"ok": True, **risk_engine.public_info()}
+    if not wants_json():
+        tiers = payload.get("tiers") or {}
+        return render_template(
+            "endpoint.html",
+            title="Model",
+            fields=tuple((name, band) for name, band in tiers.items()),
+        )
+    return jsonify(payload)
 
 
 @app.get("/dashboard")
@@ -619,6 +636,8 @@ def dashboard():
 
 @app.get("/api/me")
 def me():
+    if not wants_json():
+        return redirect("/dashboard")
     return jsonify(
         {
             "ok": True,
@@ -635,6 +654,8 @@ def me():
 
 @app.get("/api/dashboard")
 def api_dashboard():
+    if not wants_json():
+        return redirect("/dashboard")
     account = config.ACCOUNTS.get(g.user["username"], config.ACCOUNTS["karan"])
     return jsonify(
         {
@@ -731,6 +752,8 @@ def admin_page():
 
 @app.get("/api/admin/overview")
 def admin_overview():
+    if not wants_json():
+        return redirect("/admin")
     def present_fp(value: str | None, match) -> str:
         if match is None:
             return "missing"
@@ -800,7 +823,7 @@ def admin_revoke(session_id: int):
 
 @app.errorhandler(404)
 def not_found(_exc):
-    if request.path.startswith("/api/") or wants_json():
+    if wants_json():
         return json_error(404, error="not_found", message="Route not found")
     return render_template("not_found.html"), 404
 
@@ -810,7 +833,7 @@ def unhandled(exc):
     if isinstance(exc, HTTPException):
         return exc.get_response()
     log.exception("request failed")
-    if request.path.startswith("/api/"):
+    if wants_json():
         return json_error(500, error="server_error", message="Unexpected server error")
     return render_template("not_found.html", server_error=True), 500
 
