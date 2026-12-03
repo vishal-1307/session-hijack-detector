@@ -29,9 +29,9 @@
             <span class="pill">{{ current_user.role }}</span>
           </span>
           {% if current_user.role == 'admin' %}
-            <a href="/admin">Admin</a>
+            <a class="nav-link" href="/admin">Admin</a>
           {% endif %}
-          <a href="/dashboard">Account</a>
+          <a class="nav-link" href="/dashboard">Account</a>
           <form method="post" action="/api/logout">
             <button class="btn ghost" type="submit">Logout</button>
           </form>
