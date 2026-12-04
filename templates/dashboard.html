@@ -27,6 +27,7 @@
       <code>0–39 · 40–74 · 75–100</code>
     </li>
   </ol>
+  <p class="fine">Demo with two windows: in DevTools, copy only the access_token cookie into an incognito window and open /dashboard. That window is blocked. This one shows the code.</p>
 </section>
 <section class="card alert-card" id="owner-alert" {% if not owner_alert %}hidden{% endif %}>
   <p class="kicker">Session alert</p>
@@ -120,7 +121,7 @@
     </div>
     <div>
       <dt>Captured</dt>
-      <dd class="mono">{{ session_row.created_at[11:19] }} UTC</dd>
+      <dd class="mono">{{ format_ist(session_row.created_at) }}</dd>
     </div>
   </dl>
 </section>
@@ -137,7 +138,7 @@
       <tbody id="trail">
         {% for row in history %}
           <tr>
-            <td class="mono">{{ row.created_at[11:19] }}</td>
+            <td class="mono">{{ row.time_ist }}</td>
             <td class="mono">{{ row.risk_score if row.risk_score is not none else '—' }}</td>
             <td><span class="tag tag-{{ row.decision|lower }}">{{ row.decision }}</span></td>
             <td class="mono">{{ row.interval_s if row.interval_s is not none else '—' }}</td>

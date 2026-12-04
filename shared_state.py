@@ -67,6 +67,8 @@ def save_session(session: dict) -> None:
         "baseline_ip": session.get("baseline_ip") or "",
         "baseline_ua": session.get("baseline_ua") or "",
         "baseline_fp": session.get("baseline_fp") or "",
+        "baseline_device": session.get("baseline_device") or "",
+        "grace_until": session.get("grace_until"),
         "created_at": session.get("created_at"),
         "last_seen": session.get("last_seen"),
         "revoked": int(session.get("revoked") or 0),

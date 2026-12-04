@@ -422,6 +422,93 @@ class FlowTests(unittest.TestCase):
         # The original token is already dead, so this is the revoked page, not a 200 dashboard.
         self.assertIn("Sign in again", page.get_data(as_text=True))
 
+    def test_post_confirm_polls_do_not_revoke_the_owner(self):
+        token = self.login(ua="OwnerBrowser/1.0", ip="10.7.7.7", fp="2" * 64)
+        time.sleep(0.4)
+        self.dash(token, ua="OwnerBrowser/1.0", ip="10.7.7.7", fp="2" * 64)
+        time.sleep(0.4)
+        stolen = self.dash(token, ua=UA_OTHER, ip=IP_OTHER, fp=FP_OTHER)
+        self.assertEqual(stolen.status_code, 403, stolen.get_json())
+        time.sleep(0.4)
+        owner = self.dash(token, ua="OwnerBrowser/1.0", ip="10.7.7.7", fp="2" * 64)
+        code = owner.get_json()["owner_alert"]["demo_otp"]
+        verified = self.client.post(
+            "/api/step-up/verify",
+            json={"otp": code},
+            headers=self.auth_headers(token, ua="OwnerBrowser/1.0", ip="10.7.7.7", fp="2" * 64),
+        )
+        self.assertEqual(verified.status_code, 200, verified.get_json())
+        rotated = verified.get_json()["token"]
+        for _ in range(8):
+            headers = self.auth_headers(rotated, ua="OwnerBrowser/1.0", ip="10.7.7.7", fp="2" * 64)
+            headers["X-Aegis-Poll"] = "1"
+            refresh = self.client.get("/api/dashboard", headers=headers)
+            body = refresh.get_json()
+            self.assertEqual(refresh.status_code, 200, body)
+            self.assertEqual(body["decision"], "ALLOW")
+            self.assertLess(body["risk_score"], 40)
+            self.assertNotIn("elevated_rate", body.get("reasons") or [])
+
+    def test_admin_polls_stay_allow(self):
+        token = self.login("admin", "Admin@123", ua="AdminBrowser/9.0", ip="10.7.7.8", fp="3" * 64)
+        for _ in range(8):
+            headers = self.auth_headers(token, ua="AdminBrowser/9.0", ip="10.7.7.8", fp="3" * 64)
+            headers["X-Aegis-Poll"] = "1"
+            refresh = self.client.get("/api/admin/overview", headers=headers)
+            body = refresh.get_json()
+            self.assertEqual(refresh.status_code, 200, body)
+            self.assertEqual(body["decision"], "ALLOW")
+            self.assertLess(body["risk_score"], 40)
+            self.assertNotIn("elevated_rate", body.get("reasons") or [])
+
+    def test_cookie_without_device_secret_is_a_hijack(self):
+        token = self.login(ua=UA, ip="10.7.7.9", fp=FP)
+        access = self.client.get_cookie("access_token")
+        self.assertIsNotNone(access)
+        other = appmod.app.test_client()
+        other.set_cookie("access_token", access.value)
+        replay = other.get(
+            "/api/dashboard",
+            headers={
+                "Accept": "application/json",
+                "User-Agent": UA,
+                "X-Forwarded-For": "10.7.7.9",
+                "X-Device-Fingerprint": FP,
+            },
+        )
+        body = replay.get_json()
+        self.assertEqual(replay.status_code, 403, body)
+        self.assertNotIn("demo_otp", body)
+        self.assertIn("device_changed", body.get("reasons") or [])
+        self.assertEqual(body["label"], appmod.risk_label(body["risk_score"]))
+        time.sleep(0.4)
+        owner = self.dash(token, ua=UA, ip="10.7.7.9", fp=FP)
+        self.assertEqual(owner.status_code, 200, owner.get_json())
+        self.assertIn("another device", owner.get_json()["owner_alert"]["message"])
+
+    def test_step_up_page_shows_suspicious_label(self):
+        token = self.login(ua="LabelBrowser/1.0", ip="10.7.7.10", fp="4" * 64)
+        time.sleep(0.4)
+        self.dash(token, ua="LabelBrowser/1.0", ip="10.7.7.10", fp="4" * 64)
+        time.sleep(0.4)
+        challenge = self.dash(token, ua=UA_OTHER, ip="10.7.7.10", fp="4" * 64)
+        self.assertEqual(challenge.get_json()["decision"], "STEP_UP")
+        headers = self.auth_headers(token, ua=UA_OTHER, ip="10.7.7.10", fp="4" * 64)
+        headers["Accept"] = "text/html"
+        page = self.client.get("/step-up", headers=headers)
+        self.assertEqual(page.status_code, 200)
+        self.assertIn("Suspicious", page.get_data(as_text=True))
+
+    def test_second_simulate_hijack_includes_forced_relogin(self):
+        token = self.login(ua="SimBrowser/1.0", ip="10.7.7.11", fp="5" * 64)
+        headers = self.auth_headers(token, ua="SimBrowser/1.0", ip="10.7.7.11", fp="5" * 64)
+        first = self.client.post("/api/demo/hijack", headers=headers)
+        self.assertEqual(first.status_code, 200, first.get_json())
+        second = self.client.post("/api/demo/hijack", headers=headers)
+        body = second.get_json()
+        self.assertEqual(second.status_code, 403, body)
+        self.assertIn("forced_relogin", body.get("reasons") or [])
+
 
 if __name__ == "__main__":
     unittest.main()
