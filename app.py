@@ -254,6 +254,11 @@ def _drift_flag(match) -> int | None:
     return 0 if int(match) == 1 else 1
 
 
+def _short_agent(ua: str) -> str:
+    text = ua or "unknown browser"
+    return text if len(text) <= 42 else text[:39] + "…"
+
+
 def risk_label(score) -> str:
     if score is None:
         return "Dangerous"
@@ -590,7 +595,7 @@ def assess_session(session: dict) -> risk_engine.ScoreResult:
             "reasons": reasons,
             "message": (
                 f"Someone tried to use your session from another device "
-                f"({ip}, {ua}, {seen_at[11:19]} UTC)."
+                f"({ip}, {_short_agent(ua)}, {seen_at[11:19]} UTC)."
             ),
         }
         database.set_hijack_state(
@@ -1216,7 +1221,7 @@ def demo_hijack():
         "reasons": reasons,
         "message": (
             f"Someone tried to use your session from another device "
-            f"({fake_ip}, {fake_ua}, {seen[11:19]} UTC)."
+            f"({fake_ip}, {_short_agent(fake_ua)}, {seen[11:19]} UTC)."
         ),
     }
     database.set_hijack_state(
