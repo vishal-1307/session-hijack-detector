@@ -267,6 +267,10 @@ def _ensure_telemetry_columns() -> None:
         _ensure_column("telemetry", column, "TEXT")
     for column in ("ip_match", "ua_match"):
         _ensure_column("telemetry", column, "INTEGER")
+    _ensure_column("telemetry", "event", "TEXT")
+    _ensure_column("sessions", "hijack_count", "INTEGER")
+    _ensure_column("sessions", "hijack_verified", "INTEGER")
+    _ensure_column("sessions", "owner_alert", "TEXT")
 
 
 def _ensure_email_column() -> None:
@@ -409,6 +413,7 @@ def ensure_session_from_snapshot(snap: dict) -> dict | None:
                 snap.get("last_reasons"),
             ),
         )
+        _copy_hijack_fields(session_id, snap)
         return get_session_by_id(session_id)
 
     snap_seen = snap.get("last_seen") or ""
@@ -424,6 +429,7 @@ def ensure_session_from_snapshot(snap: dict) -> dict | None:
             """,
             (snap.get("revoke_reason") or "revoked", snap.get("revoke_reason") or "revoked", existing["id"]),
         )
+        _copy_hijack_fields(existing["id"], snap)
         return get_session_by_id(existing["id"])
     if snap_seen > local_seen:
         execute(
@@ -456,8 +462,25 @@ def ensure_session_from_snapshot(snap: dict) -> dict | None:
                 existing["id"],
             ),
         )
+        _copy_hijack_fields(existing["id"], snap)
         return get_session_by_id(existing["id"])
     return existing
+
+
+def _copy_hijack_fields(session_id: int, snap: dict) -> None:
+    execute(
+        """
+        UPDATE sessions
+        SET hijack_count = ?, hijack_verified = ?, owner_alert = ?
+        WHERE id = ?
+        """,
+        (
+            int(snap.get("hijack_count") or 0),
+            int(snap.get("hijack_verified") or 0),
+            snap.get("owner_alert"),
+            session_id,
+        ),
+    )
 
 
 def get_session_by_id(session_id: int) -> dict | None:
@@ -500,6 +523,7 @@ def apply_score(
     endpoint: str = "",
     ip_match: int | None = None,
     ua_match: int | None = None,
+    event: str = "request",
 ) -> None:
     with connection() as conn:
         cur = conn.cursor()
@@ -548,9 +572,9 @@ def apply_score(
                 INSERT INTO telemetry (
                     created_at, session_id, username, ip, user_agent, fingerprint,
                     fp_match, gap_ms, risk_score, base_score, decision, reasons,
-                    endpoint, ip_match, ua_match
+                    endpoint, ip_match, ua_match, event
                 )
-                SELECT ?, id, username, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                SELECT ?, id, username, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
                 FROM sessions WHERE id = ?
                 """
             ),
@@ -568,6 +592,7 @@ def apply_score(
                 endpoint,
                 ip_match,
                 ua_match,
+                event,
                 session_id,
             ),
         )
@@ -593,8 +618,8 @@ def log_revoked_attempt(
                 INSERT INTO telemetry (
                     created_at, session_id, username, ip, user_agent, fingerprint,
                     fp_match, gap_ms, risk_score, base_score, decision, reasons,
-                    endpoint, ip_match, ua_match
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, 'REVOKE', 'session_revoked', ?, ?, ?)
+                    endpoint, ip_match, ua_match, event
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, 'REVOKE', 'session_revoked', ?, ?, ?, 'session_revoked')
                 """
             ),
             (
@@ -661,11 +686,65 @@ def complete_step_up(session: dict, *, ip: str, ua: str, fp: str) -> None:
                 INSERT INTO telemetry (
                     created_at, session_id, username, ip, user_agent, fingerprint,
                     fp_match, gap_ms, risk_score, base_score, decision, reasons,
-                    endpoint, ip_match, ua_match
-                ) VALUES (?, ?, ?, ?, ?, ?, 1, NULL, 0, 0, 'ALLOW', 'step_up_passed', '/api/step-up/verify', 1, 1)
+                    endpoint, ip_match, ua_match, event
+                ) VALUES (?, ?, ?, ?, ?, ?, 1, NULL, 0, 0, 'ALLOW', 'step_up_passed', '/api/step-up/verify', 1, 1, 'step_up_passed')
                 """
             ),
             (seen_at, session["id"], session["username"], ip, ua, fp),
+        )
+
+
+def set_hijack_state(
+    session_id: int,
+    *,
+    hijack_count: int,
+    hijack_verified: int,
+    owner_alert: str | None,
+    last_score: int | None = None,
+    last_decision: str | None = None,
+) -> None:
+    execute(
+        """
+        UPDATE sessions
+        SET hijack_count = ?, hijack_verified = ?, owner_alert = ?,
+            last_score = COALESCE(?, last_score),
+            last_decision = COALESCE(?, last_decision)
+        WHERE id = ?
+        """,
+        (hijack_count, hijack_verified, owner_alert, last_score, last_decision, session_id),
+    )
+
+
+def confirm_owner(session_id: int, new_jti: str, seen_at: str, *, ip: str, ua: str, fp: str) -> None:
+    with connection() as conn:
+        cur = conn.cursor()
+        cur.execute(
+            _adapt(
+                """
+                UPDATE sessions
+                SET jti = ?, owner_alert = NULL, hijack_verified = 1,
+                    pending_step_up = 0, otp_code = NULL, otp_expires = NULL, otp_attempts = 0,
+                    last_seen = ?, last_decision = 'ALLOW', last_reasons = 'owner_otp_verified',
+                    last_score = 0
+                WHERE id = ?
+                """
+            ),
+            (new_jti, seen_at, session_id),
+        )
+        cur.execute(
+            _adapt(
+                """
+                INSERT INTO telemetry (
+                    created_at, session_id, username, ip, user_agent, fingerprint,
+                    fp_match, gap_ms, risk_score, base_score, decision, reasons,
+                    endpoint, ip_match, ua_match, event
+                )
+                SELECT ?, id, username, ?, ?, ?, 1, NULL, 0, 0, 'ALLOW', 'owner_otp_verified',
+                       '/api/step-up/verify', 1, 1, 'owner_otp_verified'
+                FROM sessions WHERE id = ?
+                """
+            ),
+            (seen_at, ip, ua, fp, session_id),
         )
 
 
@@ -710,7 +789,7 @@ def list_telemetry(limit: int = 80) -> list[dict]:
     return query_all(
         """
         SELECT id, created_at, username, ip, user_agent, fingerprint, fp_match,
-               gap_ms, risk_score, decision, reasons, endpoint, ip_match, ua_match
+               gap_ms, risk_score, decision, reasons, endpoint, ip_match, ua_match, event
         FROM telemetry
         ORDER BY id DESC
         LIMIT ?

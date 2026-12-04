@@ -1,0 +1,20 @@
+{% extends "base.html" %}
+{% block page_id %}blocked{% endblock %}
+{% block title %}Blocked{% endblock %}
+{% block main %}
+<section class="narrow card">
+  <p class="kicker">Blocked</p>
+  <h1>This device was blocked</h1>
+  <p>The session owner has to confirm it. This device cannot enter a code.</p>
+  <p class="amount amount-sm">{{ result.score }}</p>
+  <p class="score-label label-{{ label|lower }}">{{ label }}</p>
+  <span class="tag tag-{{ result.decision|lower }}">{{ result.decision }}</span>
+  {% if result.reasons %}
+    <ul class="reasons">
+      {% for code in result.reasons %}
+        <li>{{ reason_text.get(code, code) }}</li>
+      {% endfor %}
+    </ul>
+  {% endif %}
+</section>
+{% endblock %}

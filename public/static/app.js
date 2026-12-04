@@ -242,17 +242,44 @@
     });
   }
 
+  function scoreLabel(score) {
+    if (score == null) return "Dangerous";
+    if (score >= 75) return "Dangerous";
+    if (score >= 40) return "Suspicious";
+    return "Safe";
+  }
+
+  function showOwnerAlert(alert) {
+    const box = document.getElementById("owner-alert");
+    if (!box) return;
+    if (!alert || !alert.message) {
+      box.hidden = true;
+      return;
+    }
+    box.hidden = false;
+    const text = document.getElementById("owner-alert-text");
+    if (text) text.textContent = alert.message;
+    const meta = document.getElementById("owner-alert-meta");
+    if (meta) meta.textContent = "Score " + (alert.score == null ? "—" : alert.score) + " · " + (alert.label || scoreLabel(alert.score));
+    const code = document.getElementById("owner-otp");
+    if (code) code.textContent = alert.demo_otp || "";
+  }
+
   if (page === "dashboard") {
     const button = document.getElementById("recheck");
-    button.addEventListener("click", async function () {
+    async function refreshDashboard() {
       const note = document.getElementById("recheck-note");
       const result = await api("/api/dashboard");
       const payload = result.payload;
-      if (payload.decision === "REVOKE" || result.response.status === 403) {
+      if (result.response.status === 403 || payload.revoked) {
         window.location.href = "/login?revoked=1";
         return;
       }
       if (payload.decision === "STEP_UP" || result.response.status === 401) {
+        if (payload.owner_alert) {
+          showOwnerAlert(payload.owner_alert);
+          return;
+        }
         note.textContent = "Step-up required. Opening the challenge…";
         window.location.href = "/step-up";
         return;
@@ -261,12 +288,18 @@
         note.textContent = payload.message || "Recheck failed.";
         return;
       }
+      showOwnerAlert(payload.owner_alert);
       const score = payload.risk_score;
       const decision = payload.decision;
       const tone = decision === "ALLOW" ? "allow" : decision === "STEP_UP" ? "step" : "revoke";
       document.getElementById("score-num").textContent = score;
+      const label = document.getElementById("score-label");
+      if (label) {
+        label.textContent = payload.label || scoreLabel(score);
+        label.className = "score-label label-" + (payload.label || scoreLabel(score)).toLowerCase();
+      }
       const badge = document.getElementById("score-decision");
-      badge.textContent = decision === "STEP_UP" ? "Step-up" : decision === "REVOKE" ? "Revoke" : "Allow";
+      badge.textContent = decision;
       badge.className = "tag tag-" + String(decision || "").toLowerCase();
       document.getElementById("formula").textContent = "Base " + payload.base_score + " + " + payload.penalties;
       const fill = document.getElementById("meter-fill");
@@ -285,8 +318,45 @@
       ].join("");
       const reasons = payload.reasons && payload.reasons.length ? payload.reasons.join(", ") : "Baseline match";
       document.getElementById("reasons").innerHTML = "<span>" + escapeHtml(reasons) + "</span>";
-      note.textContent = "Rescored just now: " + decision + " " + score + ".";
-    });
+      note.textContent = "Rescored just now: " + (payload.label || scoreLabel(score)) + " " + score + ".";
+    }
+    button.addEventListener("click", refreshDashboard);
+    const simulate = document.getElementById("simulate-hijack");
+    if (simulate) {
+      simulate.addEventListener("click", async function () {
+        simulate.disabled = true;
+        const result = await api("/api/demo/hijack", { method: "POST", body: {} });
+        simulate.disabled = false;
+        if (result.response.status === 403) {
+          window.location.href = "/login?revoked=1";
+          return;
+        }
+        if (result.payload.owner_alert) showOwnerAlert(result.payload.owner_alert);
+      });
+    }
+    const ownerForm = document.getElementById("owner-otp-form");
+    if (ownerForm) {
+      ownerForm.addEventListener("submit", async function (event) {
+        event.preventDefault();
+        const error = document.getElementById("owner-otp-error");
+        error.hidden = true;
+        const result = await api("/api/step-up/verify", {
+          method: "POST",
+          body: { otp: document.getElementById("owner-otp-input").value.trim() },
+        });
+        if (result.response.ok) {
+          window.location.href = result.payload.redirect || "/dashboard";
+          return;
+        }
+        if (result.response.status === 403) {
+          window.location.href = "/login?revoked=1";
+          return;
+        }
+        error.textContent = result.payload.message || "Verification failed";
+        error.hidden = false;
+      });
+    }
+    window.setInterval(refreshDashboard, 5000);
   }
 
   if (page === "stepup") {
@@ -377,8 +447,9 @@
           const action = row.active
             ? "<button class='btn danger' type='button' data-revoke='" + row.id + "'>Revoke</button>"
             : "<span class='muted'>Terminated</span>";
+          const alertLabel = row.alert === "otp_pending" ? " OTP pending" : row.alert === "otp_verified" ? " OTP verified" : "";
           return "<tr><td>" + escapeHtml(row.username) + (row.current ? " · you" : "") + "</td><td>" +
-            tag(row.status) + "</td><td>" + (row.active ? "True" : "False") + "</td><td>" + action +
+            tag(row.status) + (alertLabel ? "<span class='fine'> " + alertLabel + "</span>" : "") + "</td><td>" + (row.active ? "True" : "False") + "</td><td>" + action +
             "</td><td class='mono'>" + escapeHtml(row.session_uid) + "</td><td class='mono'>" +
             escapeHtml(row.ip) + "</td><td class='mono'>" + escapeHtml(row.fingerprint) +
             "</td><td class='mono'>" + escapeHtml(utcTime(row.last_seen)) + "</td></tr>";
@@ -389,15 +460,20 @@
         const rows = result.payload.telemetry || [];
         telemetryBody.innerHTML = rows.map(function (row) {
           const interval = row.interval_s == null ? "—" : row.interval_s;
+          const eventName = row.event === "blocked_attacker" ? "Attacker blocked"
+            : row.event === "owner_otp_verified" ? "OTP verified"
+            : row.event === "forced_relogin" ? "Forced re-login"
+            : (row.event || "—");
           return "<tr><td class='mono'>" + escapeHtml(utcTime(row.created_at)) + "</td><td>" +
             escapeHtml(row.username) + "</td><td class='mono'>" +
             escapeHtml(row.risk_score == null ? "—" : row.risk_score) + "</td><td>" +
-            tag(row.decision) + "</td><td class='mono'>" + escapeHtml(interval) +
+            escapeHtml(row.label || scoreLabel(row.risk_score)) + "</td><td>" +
+            tag(row.decision) + "</td><td>" + escapeHtml(eventName) + "</td><td class='mono'>" + escapeHtml(interval) +
             "</td><td class='mono'>" + flag(row.ip_drift) + "</td><td class='mono'>" +
             flag(row.ua_drift) + "</td><td class='mono'>" + flag(row.fp_drift) +
             "</td><td class='mono'>" + escapeHtml(row.endpoint) + "</td><td class='mono'>" +
             escapeHtml(row.ip) + "</td></tr>";
-        }).join("") || "<tr class='empty'><td colspan='10'>No requests</td></tr>";
+        }).join("") || "<tr class='empty'><td colspan='12'>No requests</td></tr>";
       }
       note.textContent = "Updated " + new Date().toISOString().slice(11, 19) + " UTC";
     }

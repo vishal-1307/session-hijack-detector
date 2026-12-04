@@ -55,7 +55,7 @@ PUBLIC_PATHS = {
     "/favicon.svg",
     "/favicon.ico",
 }
-UNSCORED_PATHS = {"/step-up", "/api/step-up/verify", "/api/logout"}
+UNSCORED_PATHS = {"/step-up", "/api/step-up/verify", "/api/logout", "/api/demo/hijack"}
 _ready = False
 _ready_lock = threading.Lock()
 _score_lock = threading.Lock()
@@ -254,6 +254,39 @@ def _drift_flag(match) -> int | None:
     return 0 if int(match) == 1 else 1
 
 
+def risk_label(score) -> str:
+    if score is None:
+        return "Dangerous"
+    value = int(score)
+    if value >= risk_engine.REVOKE_AT:
+        return "Dangerous"
+    if value >= risk_engine.ALLOW_BELOW:
+        return "Suspicious"
+    return "Safe"
+
+
+def request_is_foreign(session: dict) -> bool:
+    ip_match = client_ip() == (session.get("baseline_ip") or "")
+    fp = request_fingerprint()
+    baseline_fp = session.get("baseline_fp") or ""
+    fp_mismatch = bool(fp) and fp != baseline_fp
+    return (not ip_match) or fp_mismatch
+
+
+def owner_alert_view(session: dict) -> dict | None:
+    raw = session.get("owner_alert")
+    if not raw:
+        return None
+    try:
+        data = json.loads(raw)
+    except (TypeError, json.JSONDecodeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    data["demo_otp"] = session.get("otp_code") or ""
+    return data
+
+
 def aligned_decision(score, stored: str | None = None) -> str:
     """A stored label never outranks the score band."""
     if score is None:
@@ -278,6 +311,8 @@ def present_event(row: dict) -> dict:
         "gap_ms": gap,
         "risk_score": score,
         "decision": aligned_decision(score, row.get("decision")),
+        "label": risk_label(score if score is not None else None),
+        "event": row.get("event") or "",
         "reasons": row.get("reasons") or "",
         "fingerprint_match": (
             "missing" if row.get("fp_match") is None else "match" if int(row.get("fp_match")) == 1 else "mismatch"
@@ -312,6 +347,7 @@ def present_session(row: dict, current_id: int | None) -> dict:
         "last_decision": status,
         "status": status,
         "active": not revoked,
+        "alert": "otp_pending" if row.get("owner_alert") else ("otp_verified" if int(row.get("hijack_verified") or 0) else ""),
         "current": row["id"] == current_id,
     }
 
@@ -347,11 +383,34 @@ def _forbidden_role():
     return render_template("forbidden.html"), 403
 
 
+def _blocked_response(result: risk_engine.ScoreResult):
+    body = {
+        "ok": False,
+        "error": "device_blocked",
+        "message": "This device was blocked. The session owner has to confirm it.",
+        "label": risk_label(result.score),
+        **result.as_dict(),
+    }
+    body.pop("demo_otp", None)
+    if wants_json() or request.path.startswith("/api/"):
+        return jsonify(body), 403
+    return (
+        render_template(
+            "blocked.html",
+            result=result,
+            label=risk_label(result.score),
+            reason_text=risk_engine.REASON_TEXT,
+        ),
+        403,
+    )
+
+
 def _revoked_response(result: risk_engine.ScoreResult | None = None, *, already: bool = False):
     body = {
         "ok": False,
-        "decision": "REVOKE",
-        "message": "Session revoked" if already else "Session revoked: hijack risk is too high",
+        "decision": "REVOKE" if result is None else result.decision,
+        "message": "This session was revoked. Sign in again.",
+        "label": risk_label(None if result is None else result.score),
     }
     if already:
         body["error"] = "session_revoked"
@@ -447,21 +506,53 @@ def assess_session(session: dict) -> risk_engine.ScoreResult:
     )
 
     decision = result.decision
-    revoked = 1 if decision == "REVOKE" or session.get("revoked") else 0
-    pending = 1 if decision == "STEP_UP" else 0
+    foreign = (ip != (session.get("baseline_ip") or "")) or (fp_match is False)
+    prior_hijacks = int(session.get("hijack_count") or 0)
+    verified = int(session.get("hijack_verified") or 0)
+    attacker_block = False
+    force_revoke = False
+    if foreign and (prior_hijacks >= 1 or verified):
+        force_revoke = True
+    elif (not foreign) and verified and decision != "ALLOW":
+        force_revoke = True
+    elif (not foreign) and decision == "REVOKE":
+        force_revoke = True
+    elif foreign:
+        attacker_block = True
+
+    revoked = 1 if force_revoke else 0
+    pending = 0 if attacker_block or force_revoke else (1 if decision == "STEP_UP" else 0)
     otp_code = session.get("otp_code")
     otp_expires = session.get("otp_expires")
     otp_attempts = int(session.get("otp_attempts") or 0)
-    if decision == "STEP_UP":
+    event = "request"
+    reasons = list(result.reasons)
+    if attacker_block:
         otp_code = f"{secrets.randbelow(900000) + 100000}"
         otp_expires = (now_utc() + timedelta(minutes=5)).isoformat()
         otp_attempts = 0
-    elif decision == "ALLOW":
+        event = "blocked_attacker"
+        if "blocked_attacker" not in reasons:
+            reasons.append("blocked_attacker")
+    elif force_revoke:
+        otp_code = None
+        otp_expires = None
+        otp_attempts = 0
+        event = "forced_relogin"
+        if "forced_relogin" not in reasons:
+            reasons.append("forced_relogin")
+    elif decision == "STEP_UP":
+        otp_code = f"{secrets.randbelow(900000) + 100000}"
+        otp_expires = (now_utc() + timedelta(minutes=5)).isoformat()
+        otp_attempts = 0
+    elif decision == "ALLOW" and not session.get("owner_alert"):
         otp_code = None
         otp_expires = None
         otp_attempts = 0
 
     seen_at = now_utc().isoformat()
+    kept_score = session.get("last_score")
+    kept_decision = session.get("last_decision")
     database.apply_score(
         session_id=session["id"],
         seen_at=seen_at,
@@ -476,7 +567,7 @@ def assess_session(session: dict) -> risk_engine.ScoreResult:
         risk_score=result.score,
         base_score=round(result.base, 2),
         decision=decision,
-        reasons=",".join(result.reasons),
+        reasons=",".join(reasons),
         burst_run=result.burst_run,
         request_count=int(session["request_count"] or 0) + 1,
         revoked=revoked,
@@ -486,12 +577,38 @@ def assess_session(session: dict) -> risk_engine.ScoreResult:
         otp_expires=otp_expires,
         otp_attempts=otp_attempts,
         baseline_fp=baseline_fp if lazy_bind or baseline_fp else (session.get("baseline_fp") or ""),
+        event=event,
     )
+    if attacker_block:
+        alert = {
+            "ip": ip,
+            "user_agent": ua,
+            "fingerprint": (fp or "")[:12],
+            "at": seen_at,
+            "score": result.score,
+            "label": risk_label(result.score),
+            "reasons": reasons,
+            "message": (
+                f"Someone tried to use your session from another device "
+                f"({ip}, {ua}, {seen_at[11:19]} UTC)."
+            ),
+        }
+        database.set_hijack_state(
+            session["id"],
+            hijack_count=prior_hijacks + 1,
+            hijack_verified=verified,
+            owner_alert=json.dumps(alert),
+            last_score=kept_score if kept_score is not None else 0,
+            last_decision=kept_decision or "ALLOW",
+        )
     if lazy_bind:
         session["baseline_fp"] = baseline_fp
+    result.reasons = reasons
     publish_session(session["id"])
     g.seen_fp = fp
-    g.fresh_otp = otp_code if decision == "STEP_UP" else None
+    g.attacker_block = attacker_block
+    g.force_revoke = force_revoke
+    g.fresh_otp = otp_code if decision == "STEP_UP" and not attacker_block and not force_revoke else None
     return result
 
 
@@ -516,7 +633,9 @@ def gate():
         if g.user["role"] != "admin":
             return _forbidden_role()
 
-    if request.path in UNSCORED_PATHS:
+    if request.path in UNSCORED_PATHS and not (
+        request.path in {"/step-up", "/api/step-up/verify"} and request_is_foreign(g.session)
+    ):
         return None
 
     if int(g.session.get("revoked") or 0) == 1:
@@ -543,6 +662,10 @@ def gate():
             return _revoked_response(already=True)
         result = assess_session(current)
     g.risk = result
+    if getattr(g, "force_revoke", False):
+        return _revoked_response(result)
+    if getattr(g, "attacker_block", False):
+        return _blocked_response(result)
     if result.decision == "REVOKE":
         return _revoked_response(result)
     if result.decision == "STEP_UP":
@@ -584,6 +707,7 @@ def inject_globals():
         "demo_otp_exposed": config.DEMO_EXPOSE_OTP,
         "reason_text": risk_engine.REASON_TEXT,
         "policy": risk_engine.public_info(),
+        "risk_label": risk_label,
     }
 
 
@@ -842,6 +966,8 @@ def dashboard():
         risk=g.risk,
         history=history,
         session_row=session_row,
+        owner_alert=owner_alert_view(session_row),
+        label=risk_label(g.risk.score),
     )
 
 
@@ -887,9 +1013,83 @@ def api_dashboard():
                 "user_agent": g.session["baseline_ua"],
                 "fingerprint": g.session["baseline_fp"],
             },
+            "label": risk_label(g.risk.score),
+            "owner_alert": owner_alert_view(database.get_session_by_id(g.session["id"]) or g.session),
             **g.risk.as_dict(),
         }
     )
+
+
+def _verify_owner_alert(session: dict):
+    if request_is_foreign(session):
+        result = risk_engine.score_request(
+            ip_match=False,
+            ua_match=False,
+            fp_match=False,
+            gap_seconds=2.0,
+            burst_run=0,
+            recent_count=1,
+            is_first=False,
+        )
+        return _blocked_response(result)
+    if not _otp_current(session):
+        session = _issue_otp(session)
+        message = "That code expired. A new demo code is ready."
+        if wants_json():
+            body = {"ok": False, "error": "otp_expired", "message": message, "owner_alert": owner_alert_view(session)}
+            if config.DEMO_EXPOSE_OTP:
+                body["demo_otp"] = session.get("otp_code")
+            return jsonify(body), 401
+        return _stepup_context(session, error=message), 401
+    payload = request_payload()
+    code = str(payload.get("otp") or "").strip()
+    if not secrets.compare_digest(code, str(session["otp_code"])):
+        attempts = int(session.get("otp_attempts") or 0) + 1
+        lockout = attempts >= 5
+        database.mark_otp_failure(session["id"], attempts, revoke=lockout)
+        publish_session(session["id"])
+        if lockout:
+            if wants_json():
+                return json_error(403, decision="REVOKE", error="otp_failed", message="This session was revoked. Sign in again.")
+            return render_template("revoked.html", result=None, already=True), 403
+        remaining = 5 - attempts
+        message = f"Incorrect code. {remaining} attempts left."
+        if wants_json():
+            return json_error(401, error="otp_incorrect", message=message)
+        return _stepup_context(session, error=message), 401
+
+    old_jti = session["jti"]
+    new_jti = secrets.token_urlsafe(24)
+    seen = now_utc().isoformat()
+    database.confirm_owner(
+        session["id"],
+        new_jti,
+        seen,
+        ip=client_ip(),
+        ua=normalize_ua(request.headers.get("User-Agent")),
+        fp=request_fingerprint() or session.get("baseline_fp") or "",
+    )
+    fresh = database.get_session_by_id(session["id"]) or session
+    retired = dict(fresh)
+    retired["jti"] = old_jti
+    retired["revoked"] = 1
+    retired["revoke_reason"] = "token_rotated"
+    retired["owner_alert"] = None
+    shared_state.save_session(retired)
+    publish_session(fresh["id"])
+    token = issue_token(fresh)
+    destination = home_for(fresh["role"])
+    if wants_json():
+        response = jsonify({
+            "ok": True,
+            "decision": "ALLOW",
+            "token": token,
+            "redirect": destination,
+            "message": "It's you. This session continues on a new token.",
+        })
+    else:
+        response = redirect(destination)
+    return set_auth_cookies(response, token, request_fingerprint() or fresh.get("baseline_fp") or "")
 
 
 def _otp_current(session: dict) -> bool:
@@ -923,6 +1123,123 @@ def _stepup_context(session: dict, error: str | None = None):
     )
 
 
+@app.post("/api/demo/hijack")
+def demo_hijack():
+    """Replay this session from a made-up device. The caller stays the owner."""
+    session = database.get_session_by_id(g.session["id"]) or g.session
+    if int(session.get("revoked") or 0):
+        return _revoked_response(already=True)
+    fake_ip = "203.0.113.50"
+    fake_ua = "HijackBrowser/1.0"
+    fake_fp = "ab" * 32
+    result = risk_engine.score_request(
+        ip_match=False,
+        ua_match=False,
+        fp_match=False,
+        gap_seconds=2.0,
+        burst_run=0,
+        recent_count=1,
+        is_first=False,
+    )
+    prior = int(session.get("hijack_count") or 0)
+    verified = int(session.get("hijack_verified") or 0)
+    seen = now_utc().isoformat()
+    reasons = list(result.reasons)
+    if prior >= 1 or verified:
+        if "forced_relogin" not in reasons:
+            reasons.append("forced_relogin")
+        database.apply_score(
+            session_id=session["id"],
+            seen_at=seen,
+            ip=fake_ip,
+            ua=fake_ua,
+            fp=fake_fp,
+            fp_match=0,
+            ip_match=0,
+            ua_match=0,
+            gap_ms=None,
+            risk_score=result.score,
+            base_score=round(result.base, 2),
+            decision=result.decision,
+            reasons=",".join(reasons),
+            burst_run=0,
+            request_count=int(session.get("request_count") or 0) + 1,
+            revoked=1,
+            revoke_reason="forced_relogin",
+            pending_step_up=0,
+            otp_code=None,
+            otp_expires=None,
+            otp_attempts=0,
+            baseline_fp=session.get("baseline_fp") or "",
+            endpoint="/api/demo/hijack",
+            event="forced_relogin",
+        )
+        publish_session(session["id"])
+        return _revoked_response(result)
+    code = f"{secrets.randbelow(900000) + 100000}"
+    expires = (now_utc() + timedelta(minutes=5)).isoformat()
+    if "blocked_attacker" not in reasons:
+        reasons.append("blocked_attacker")
+    database.apply_score(
+        session_id=session["id"],
+        seen_at=seen,
+        ip=fake_ip,
+        ua=fake_ua,
+        fp=fake_fp,
+        fp_match=0,
+        ip_match=0,
+        ua_match=0,
+        gap_ms=None,
+        risk_score=result.score,
+        base_score=round(result.base, 2),
+        decision=result.decision,
+        reasons=",".join(reasons),
+        burst_run=0,
+        request_count=int(session.get("request_count") or 0) + 1,
+        revoked=0,
+        revoke_reason=session.get("revoke_reason"),
+        pending_step_up=0,
+        otp_code=code,
+        otp_expires=expires,
+        otp_attempts=0,
+        baseline_fp=session.get("baseline_fp") or "",
+        endpoint="/api/demo/hijack",
+        event="blocked_attacker",
+    )
+    alert = {
+        "ip": fake_ip,
+        "user_agent": fake_ua,
+        "fingerprint": fake_fp[:12],
+        "at": seen,
+        "score": result.score,
+        "label": risk_label(result.score),
+        "reasons": reasons,
+        "message": (
+            f"Someone tried to use your session from another device "
+            f"({fake_ip}, {fake_ua}, {seen[11:19]} UTC)."
+        ),
+    }
+    database.set_hijack_state(
+        session["id"],
+        hijack_count=prior + 1,
+        hijack_verified=0,
+        owner_alert=json.dumps(alert),
+        last_score=session.get("last_score") if session.get("last_score") is not None else 0,
+        last_decision=session.get("last_decision") or "ALLOW",
+    )
+    publish_session(session["id"])
+    fresh = database.get_session_by_id(session["id"]) or session
+    return jsonify({
+        "ok": True,
+        "blocked": True,
+        "score": result.score,
+        "label": risk_label(result.score),
+        "decision": result.decision,
+        "owner_alert": owner_alert_view(fresh),
+        "message": "That device was blocked. Confirm it is you with the demo code.",
+    })
+
+
 @app.get("/step-up")
 def step_up_page():
     session = database.get_session_by_id(g.session["id"])
@@ -938,6 +1255,8 @@ def verify_step_up():
     session = database.get_session_by_id(g.session["id"])
     if session is None or int(session.get("revoked") or 0):
         return _revoked_response(already=True)
+    if session.get("owner_alert"):
+        return _verify_owner_alert(session)
     if not int(session.get("pending_step_up") or 0):
         return json_error(400, error="no_challenge", message="No step-up challenge is waiting")
     if not _otp_current(session):

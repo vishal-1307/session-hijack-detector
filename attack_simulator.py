@@ -334,6 +334,7 @@ def run(base, username, password, pause):
         line("replay from other context", *stolen)
         check(stolen[0] == 403, "stolen replay was not HTTP 403")
         check(stolen[1].get("decision") == "REVOKE", "stolen replay was not REVOKE")
+        check(not stolen[1].get("demo_otp"), "stolen replay offered an OTP to the attacker")
         check((stolen[1].get("risk_score") or 0) >= 75, "stolen replay score below 75")
         for reason in ("ip_changed", "ua_changed", "fingerprint_changed"):
             check(reason in (stolen[1].get("reasons") or []), f"stolen replay missing {reason}")
@@ -411,6 +412,71 @@ def run(base, username, password, pause):
                     rebound[0] != 0 and (rebound[1].get("risk_score") or 99) <= 39,
                     "rebound score left the allow band",
                 )
+
+        print("\n[6] Hijack: block the new device, OTP to the owner, then force re-login")
+        status, payload, elapsed = client.call(
+            "POST",
+            "/api/login",
+            ua=UA_OK,
+            ip=IP_OK,
+            fp=FP_OK,
+            body={"username": username, "password": password, "fingerprint": FP_OK},
+        )
+        line("login", status, payload, elapsed)
+        owner_token = payload.get("token") if status == 200 else None
+        if check(status == 200 and owner_token, "hijack-flow login failed"):
+            time.sleep(pause)
+            primed = client.call("GET", "/api/dashboard", token=owner_token, ua=UA_OK, ip=IP_OK, fp=FP_OK)
+            line("owner browse", *primed)
+            check(primed[1].get("decision") == "ALLOW", "owner browse was not ALLOW")
+            time.sleep(pause)
+            blocked = client.call("GET", "/api/dashboard", token=owner_token, ua=UA_STOLEN, ip=IP_STOLEN, fp=FP_STOLEN)
+            line("attacker replay", *blocked)
+            check(blocked[0] == 403, "attacker was not blocked")
+            check(not blocked[1].get("demo_otp"), "attacker received a demo OTP")
+            check((blocked[1].get("risk_score") or 0) >= 75, "attacker score below 75")
+            attacker_label = blocked[1].get("label")
+            check(attacker_label == "Dangerous", "attacker label did not match a 75+ score")
+            time.sleep(pause)
+            owner = client.call("GET", "/api/dashboard", token=owner_token, ua=UA_OK, ip=IP_OK, fp=FP_OK)
+            line("owner alert", *owner)
+            alert = owner[1].get("owner_alert") or {}
+            code = alert.get("demo_otp")
+            check(owner[0] == 200 and owner[1].get("decision") == "ALLOW", "owner was not still allowed")
+            check(bool(code), "owner did not receive the demo OTP")
+            check("another device" in (alert.get("message") or ""), "owner alert did not name the other device")
+            partial["Hijack blocked, OTP to owner"] = [blocked, owner]
+            if code:
+                status, verified, elapsed = client.call(
+                    "POST",
+                    "/api/step-up/verify",
+                    token=owner_token,
+                    ua=UA_OK,
+                    ip=IP_OK,
+                    fp=FP_OK,
+                    body={"otp": code},
+                )
+                line("owner confirms", status, verified, elapsed)
+                rotated = verified.get("token")
+                check(status == 200 and verified.get("ok") and rotated, "owner OTP did not rotate the token")
+                dead = client.call("GET", "/api/dashboard", token=owner_token, ua=UA_STOLEN, ip=IP_STOLEN, fp=FP_STOLEN)
+                line("old token", *dead)
+                check(dead[0] in {401, 403}, "attacker's old token was still accepted")
+                if rotated:
+                    time.sleep(pause)
+                    alive = client.call("GET", "/api/dashboard", token=rotated, ua=UA_OK, ip=IP_OK, fp=FP_OK)
+                    line("rotated session", *alive)
+                    check(alive[1].get("decision") == "ALLOW", "rotated session was not allowed")
+                    time.sleep(pause)
+                    again = client.call("GET", "/api/dashboard", token=rotated, ua=UA_STOLEN, ip=IP_STOLEN, fp=FP_STOLEN)
+                    line("second hijack", *again)
+                    check(again[0] == 403, "second hijack was not blocked")
+                    check("Sign in again" in (again[1].get("message") or ""), "second hijack did not force re-login")
+                    follow = client.call("GET", "/api/dashboard", token=rotated, ua=UA_OK, ip=IP_OK, fp=FP_OK)
+                    line("owner after revoke", *follow)
+                    check(follow[0] == 403, "owner was not forced to re-login")
+                    check("Sign in again" in (follow[1].get("message") or ""), "owner revoke message missing")
+                    partial["Forced re-login"] = [again, follow]
     except Exception as exc:
         failures.append(f"{type(exc).__name__}: {exc}")
     finally:
@@ -421,6 +487,8 @@ def run(base, username, password, pause):
             "Stolen JWT replay",
             "Burst scraping",
             "After OTP rebind",
+            "Hijack blocked, OTP to owner",
+            "Forced re-login",
         )
         rows = [scenario_row(name, partial[name]) for name in order if partial.get(name)]
         if rows:
