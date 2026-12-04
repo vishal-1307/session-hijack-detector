@@ -266,4 +266,7 @@ REASON_TEXT = {
     "request_rate": "Request rate matches automated scraping",
     "behavioral_anomaly": "Request timing is outside the normal browsing model",
     "session_revoked": "Session was already revoked",
+    "blocked_attacker": "A different device presented this session and was blocked",
+    "forced_relogin": "A later anomaly revoked the session",
+    "owner_otp_verified": "The original device confirmed the session",
 }

@@ -539,6 +539,17 @@ table.dense th, table.dense td { white-space: nowrap; }
   margin: var(--space-2) 0;
   letter-spacing: -0.04em;
 }
+.score-label { margin: 0 0 var(--space-3); font-weight: 700; letter-spacing: -0.02em; }
+.label-safe { color: var(--allow); }
+.label-suspicious { color: var(--step); }
+.label-dangerous { color: var(--revoke); }
+.alert-card {
+  border-color: var(--revoke-line);
+  background: var(--revoke-bg);
+}
+.alert-card h2 { font-size: 22px; }
+.head-actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.head-actions .btn { margin-top: 0; }
 .narrow { width: min(640px, 100%); margin: 0 auto; }
 .step-grid {
   display: flex;
@@ -631,6 +642,7 @@ tr.empty td, tr.loading td {
   .features { grid-template-columns: 1fr 1fr; }
   .steps li, .features article, .tier { min-height: 0; }
   .page-head { align-items: stretch; }
+  .head-actions { display: grid; width: 100%; }
   .page-head .btn { width: 100%; }
   .stats { grid-template-columns: 1fr 1fr; }
   .cred-grid, .meta { grid-template-columns: 1fr 1fr; }

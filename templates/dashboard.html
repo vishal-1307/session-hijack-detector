@@ -28,13 +28,35 @@
     </li>
   </ol>
 </section>
+<section class="card alert-card" id="owner-alert" {% if not owner_alert %}hidden{% endif %}>
+  <p class="kicker">Session alert</p>
+  <p class="lede" id="owner-alert-text">{{ owner_alert.message if owner_alert else '' }}</p>
+  <p class="fine" id="owner-alert-meta">
+    {% if owner_alert %}Score {{ owner_alert.score }} · {{ owner_alert.label }}{% endif %}
+  </p>
+  <div class="otp-box">
+    <p class="kicker">Demo OTP</p>
+    <p class="otp" id="owner-otp">{{ owner_alert.demo_otp if owner_alert else '' }}</p>
+  </div>
+  <form id="owner-otp-form">
+    <div class="field">
+      <label for="owner-otp-input">Code</label>
+      <input id="owner-otp-input" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="6 digits">
+    </div>
+    <button class="btn primary" type="submit">It's me</button>
+    <p id="owner-otp-error" class="alert" hidden></p>
+  </form>
+</section>
 <section class="page-head">
   <div>
     <p class="kicker">Account</p>
     <h1 class="amount">{{ account.balance }}</h1>
     <p class="muted mono">{{ account.account }}</p>
   </div>
-  <button class="btn primary" id="recheck" type="button">Recheck</button>
+  <div class="head-actions">
+    <button class="btn ghost" id="simulate-hijack" type="button">Simulate hijack</button>
+    <button class="btn primary" id="recheck" type="button">Recheck</button>
+  </div>
 </section>
 <section class="dash">
   <article class="card risk-card">
@@ -42,7 +64,8 @@
       <p class="kicker">Risk</p>
       <span class="tag tag-{{ risk.decision|lower }}" id="score-decision">{{ risk.decision }}</span>
     </div>
-    <p class="score-num" id="score-num">{{ risk.score }}</p>
+      <p class="score-num" id="score-num">{{ risk.score }}</p>
+      <p class="score-label label-{{ label|lower }}" id="score-label">{{ label }}</p>
     <div class="meter tone-{{ tone }}" id="meter">
       <span id="meter-fill" style="width: {{ risk.score }}%"></span>
     </div>

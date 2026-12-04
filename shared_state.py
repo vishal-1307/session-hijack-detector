@@ -81,6 +81,9 @@ def save_session(session: dict) -> None:
         "last_base": session.get("last_base"),
         "last_decision": session.get("last_decision"),
         "last_reasons": session.get("last_reasons"),
+        "hijack_count": int(session.get("hijack_count") or 0),
+        "hijack_verified": int(session.get("hijack_verified") or 0),
+        "owner_alert": session.get("owner_alert"),
     }
     try:
         cache.set(_session_key(session["jti"]), payload, {"ttl": _SESSION_TTL, "name": "aegis-session"})

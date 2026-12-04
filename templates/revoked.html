@@ -5,10 +5,15 @@
 <section class="narrow card">
   <p class="kicker">Revoked</p>
   <h1>Session revoked</h1>
-  <p>This session was revoked. Sign in again to continue.</p>
+  <p>This session was revoked. Sign in again.</p>
   {% if result %}
     <p class="amount amount-sm">{{ result.score }}</p>
-    <p class="tag-row"><span class="tag tag-revoke">REVOKE</span></p>
+    <p class="score-label label-{{ risk_label(result.score)|lower }}">{{ risk_label(result.score) }}</p>
+    <ul class="reasons">
+      {% for code in result.reasons %}
+        <li>{{ reason_text.get(code, code) }}</li>
+      {% endfor %}
+    </ul>
   {% endif %}
   <a class="btn primary" href="/login?revoked=1">Sign in</a>
 </section>

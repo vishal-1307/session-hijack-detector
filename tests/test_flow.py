@@ -361,6 +361,67 @@ class FlowTests(unittest.TestCase):
         self.assertIn("This session was revoked", notice.get_data(as_text=True))
         self.assertNotEqual(new_code, "000000")
 
+    def test_hijack_alerts_owner_then_second_attempt_revokes(self):
+        token = self.login(ua="OwnerBrowser/1.0", ip="10.6.6.6", fp="1" * 64)
+        time.sleep(0.4)
+        first = self.dash(token, ua="OwnerBrowser/1.0", ip="10.6.6.6", fp="1" * 64)
+        self.assertEqual(first.status_code, 200, first.get_json())
+        self.assertEqual(first.get_json()["label"], "Safe")
+        time.sleep(0.4)
+        stolen = self.dash(token, ua=UA_OTHER, ip=IP_OTHER, fp=FP_OTHER)
+        body = stolen.get_json()
+        self.assertEqual(stolen.status_code, 403, body)
+        self.assertGreaterEqual(body["risk_score"], 75)
+        self.assertEqual(body["decision"], "REVOKE")
+        self.assertEqual(body["label"], "Dangerous")
+        self.assertNotIn("demo_otp", body)
+        self.assertIn("blocked", body["message"].lower())
+        time.sleep(0.4)
+        owner = self.dash(token, ua="OwnerBrowser/1.0", ip="10.6.6.6", fp="1" * 64)
+        owner_body = owner.get_json()
+        self.assertEqual(owner.status_code, 200, owner_body)
+        self.assertEqual(owner_body["decision"], "ALLOW")
+        alert = owner_body["owner_alert"]
+        self.assertIn("another device", alert["message"])
+        self.assertIn(IP_OTHER, alert["message"])
+        self.assertRegex(alert["demo_otp"], r"^\d{6}$")
+        wrong = self.client.post(
+            "/api/step-up/verify",
+            json={"otp": "000000"},
+            headers=self.auth_headers(token, ua="OwnerBrowser/1.0", ip="10.6.6.6", fp="1" * 64),
+        )
+        self.assertEqual(wrong.status_code, 401)
+        self.assertIn("Incorrect", wrong.get_json()["message"])
+        verified = self.client.post(
+            "/api/step-up/verify",
+            json={"otp": alert["demo_otp"]},
+            headers=self.auth_headers(token, ua="OwnerBrowser/1.0", ip="10.6.6.6", fp="1" * 64),
+        )
+        self.assertEqual(verified.status_code, 200, verified.get_json())
+        rotated = verified.get_json()["token"]
+        self.assertTrue(rotated)
+        self.assertNotEqual(rotated, token)
+        dead = self.dash(token, ua=UA_OTHER, ip=IP_OTHER, fp=FP_OTHER)
+        self.assertIn(dead.status_code, (401, 403))
+        time.sleep(0.4)
+        alive = self.dash(rotated, ua="OwnerBrowser/1.0", ip="10.6.6.6", fp="1" * 64)
+        self.assertEqual(alive.status_code, 200, alive.get_json())
+        self.assertEqual(alive.get_json()["decision"], "ALLOW")
+        time.sleep(0.4)
+        second = self.dash(rotated, ua=UA_OTHER, ip=IP_OTHER, fp=FP_OTHER)
+        self.assertEqual(second.status_code, 403, second.get_json())
+        self.assertIn("Sign in again", second.get_json()["message"])
+        owner_dead = self.dash(rotated, ua="OwnerBrowser/1.0", ip="10.6.6.6", fp="1" * 64)
+        self.assertEqual(owner_dead.status_code, 403)
+        self.assertIn("Sign in again", owner_dead.get_json()["message"])
+
+        page = self.client.get(
+            "/dashboard",
+            headers={**self.auth_headers(token, ua="OwnerBrowser/1.0", ip="10.6.6.6", fp="1" * 64), "Accept": "text/html"},
+        )
+        # The original token is already dead, so this is the revoked page, not a 200 dashboard.
+        self.assertIn("Sign in again", page.get_data(as_text=True))
+
 
 if __name__ == "__main__":
     unittest.main()
