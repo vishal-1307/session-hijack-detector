@@ -122,6 +122,7 @@
       "X-Requested-With": "fetch",
     }, opts.headers || {});
     if (opts.body) headers["Content-Type"] = "application/json";
+    if (opts.poll) headers["X-Aegis-Poll"] = "1";
     if (window.__deviceFp) headers["X-Device-Fingerprint"] = window.__deviceFp;
     const response = await fetch(path, {
       method: opts.method || "GET",
@@ -269,7 +270,7 @@
     const button = document.getElementById("recheck");
     async function refreshDashboard() {
       const note = document.getElementById("recheck-note");
-      const result = await api("/api/dashboard");
+      const result = await api("/api/dashboard", { poll: true });
       const payload = result.payload;
       if (result.response.status === 403 || payload.revoked) {
         window.location.href = "/login?revoked=1";
@@ -405,11 +406,18 @@
     function flag(value) {
       return value == null ? "—" : String(value);
     }
-    function utcTime(value) {
+    function istTime(value) {
       if (!value) return "—";
       const parsed = new Date(value);
       if (Number.isNaN(parsed.getTime())) return String(value).slice(11, 19);
-      return parsed.toISOString().slice(11, 19);
+      const clock = new Intl.DateTimeFormat("en-GB", {
+        timeZone: "Asia/Kolkata",
+        hour: "2-digit",
+        minute: "2-digit",
+        second: "2-digit",
+        hourCycle: "h23",
+      }).format(parsed);
+      return clock + " IST";
     }
     function query() {
       const user = (document.getElementById("filter-user") || {}).value || "";
@@ -422,7 +430,7 @@
     }
     async function refresh() {
       const note = document.getElementById("admin-note");
-      const result = await api(query());
+      const result = await api(query(), { poll: true });
       if (result.response.status === 401 || result.response.status === 403) {
         window.clearInterval(timer);
         window.location.href = "/login?revoked=1";
@@ -452,7 +460,7 @@
             tag(row.status) + (alertLabel ? "<span class='fine'> " + alertLabel + "</span>" : "") + "</td><td>" + (row.active ? "True" : "False") + "</td><td>" + action +
             "</td><td class='mono'>" + escapeHtml(row.session_uid) + "</td><td class='mono'>" +
             escapeHtml(row.ip) + "</td><td class='mono'>" + escapeHtml(row.fingerprint) +
-            "</td><td class='mono'>" + escapeHtml(utcTime(row.last_seen)) + "</td></tr>";
+            "</td><td class='mono'>" + escapeHtml(istTime(row.last_seen)) + "</td></tr>";
         }).join("") || "<tr class='empty'><td colspan='8'>No sessions</td></tr>";
       }
       const telemetryBody = document.getElementById("telemetry");
@@ -464,7 +472,7 @@
             : row.event === "owner_otp_verified" ? "OTP verified"
             : row.event === "forced_relogin" ? "Forced re-login"
             : (row.event || "—");
-          return "<tr><td class='mono'>" + escapeHtml(utcTime(row.created_at)) + "</td><td>" +
+          return "<tr><td class='mono'>" + escapeHtml(istTime(row.created_at)) + "</td><td>" +
             escapeHtml(row.username) + "</td><td class='mono'>" +
             escapeHtml(row.risk_score == null ? "—" : row.risk_score) + "</td><td>" +
             escapeHtml(row.label || scoreLabel(row.risk_score)) + "</td><td>" +
@@ -475,7 +483,13 @@
             escapeHtml(row.ip) + "</td></tr>";
         }).join("") || "<tr class='empty'><td colspan='12'>No requests</td></tr>";
       }
-      note.textContent = "Updated " + new Date().toISOString().slice(11, 19) + " UTC";
+      note.textContent = "Updated " + new Intl.DateTimeFormat("en-GB", {
+        timeZone: "Asia/Kolkata",
+        hour: "2-digit",
+        minute: "2-digit",
+        second: "2-digit",
+        hourCycle: "h23",
+      }).format(new Date()) + " IST";
     }
     const sessionBody = document.getElementById("sessions");
     if (sessionBody) {

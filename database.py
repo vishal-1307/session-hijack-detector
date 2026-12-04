@@ -9,7 +9,7 @@ from __future__ import annotations
 import os
 import sqlite3
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import config
 
@@ -271,6 +271,8 @@ def _ensure_telemetry_columns() -> None:
     _ensure_column("sessions", "hijack_count", "INTEGER")
     _ensure_column("sessions", "hijack_verified", "INTEGER")
     _ensure_column("sessions", "owner_alert", "TEXT")
+    _ensure_column("sessions", "baseline_device", "TEXT")
+    _ensure_column("sessions", "grace_until", "TEXT")
 
 
 def _ensure_email_column() -> None:
@@ -471,13 +473,17 @@ def _copy_hijack_fields(session_id: int, snap: dict) -> None:
     execute(
         """
         UPDATE sessions
-        SET hijack_count = ?, hijack_verified = ?, owner_alert = ?
+        SET hijack_count = ?, hijack_verified = ?, owner_alert = ?,
+            baseline_device = COALESCE(?, baseline_device),
+            grace_until = ?
         WHERE id = ?
         """,
         (
             int(snap.get("hijack_count") or 0),
             int(snap.get("hijack_verified") or 0),
             snap.get("owner_alert"),
+            snap.get("baseline_device"),
+            snap.get("grace_until"),
             session_id,
         ),
     )
@@ -492,6 +498,7 @@ def recent_telemetry_count(session_id: int, since_iso: str) -> int:
         """
         SELECT COUNT(*) AS n FROM telemetry
         WHERE session_id = ? AND created_at >= ?
+          AND COALESCE(event, '') NOT IN ('poll', 'grace')
         """,
         (session_id, since_iso),
     )
@@ -657,6 +664,7 @@ def mark_otp_failure(session_id: int, attempts: int, *, revoke: bool) -> None:
 
 def complete_step_up(session: dict, *, ip: str, ua: str, fp: str) -> None:
     seen_at = now_iso()
+    session["grace_until"] = (datetime.now(timezone.utc) + timedelta(seconds=30)).isoformat()
     with connection() as conn:
         cur = conn.cursor()
         cur.execute(
@@ -674,11 +682,12 @@ def complete_step_up(session: dict, *, ip: str, ua: str, fp: str) -> None:
                     last_seen = ?,
                     last_decision = 'ALLOW',
                     last_reasons = 'step_up_passed',
-                    last_score = 0
+                    last_score = 0,
+                    grace_until = ?
                 WHERE id = ?
                 """
             ),
-            (ip, ua, fp, seen_at, session["id"]),
+            (ip, ua, fp, seen_at, session.get("grace_until") or seen_at, session["id"]),
         )
         cur.execute(
             _adapt(
@@ -715,7 +724,7 @@ def set_hijack_state(
     )
 
 
-def confirm_owner(session_id: int, new_jti: str, seen_at: str, *, ip: str, ua: str, fp: str) -> None:
+def confirm_owner(session_id: int, new_jti: str, seen_at: str, *, ip: str, ua: str, fp: str, grace_until: str) -> None:
     with connection() as conn:
         cur = conn.cursor()
         cur.execute(
@@ -725,11 +734,11 @@ def confirm_owner(session_id: int, new_jti: str, seen_at: str, *, ip: str, ua: s
                 SET jti = ?, owner_alert = NULL, hijack_verified = 1,
                     pending_step_up = 0, otp_code = NULL, otp_expires = NULL, otp_attempts = 0,
                     last_seen = ?, last_decision = 'ALLOW', last_reasons = 'owner_otp_verified',
-                    last_score = 0
+                    last_score = 0, grace_until = ?
                 WHERE id = ?
                 """
             ),
-            (new_jti, seen_at, session_id),
+            (new_jti, seen_at, grace_until, session_id),
         )
         cur.execute(
             _adapt(

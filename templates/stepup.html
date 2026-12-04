@@ -6,7 +6,10 @@
   <p class="kicker">Step-up</p>
   <div class="score-head">
     <h1 class="amount amount-sm">{{ score if score is not none else '—' }}</h1>
-    <span class="tag tag-step_up">Step-up</span>
+    {% if score is not none %}
+      <p class="score-label label-{{ risk_label(score)|lower }}">{{ risk_label(score) }}</p>
+    {% endif %}
+    <span class="tag tag-step_up">STEP_UP</span>
   </div>
   <div class="meter tone-step" aria-hidden="true">
     <span style="width: {{ score if score is not none else 0 }}%"></span>

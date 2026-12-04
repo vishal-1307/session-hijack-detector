@@ -13,6 +13,7 @@ import re
 import secrets
 import threading
 from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 import jwt
 from flask import (
@@ -56,6 +57,8 @@ PUBLIC_PATHS = {
     "/favicon.ico",
 }
 UNSCORED_PATHS = {"/step-up", "/api/step-up/verify", "/api/logout", "/api/demo/hijack"}
+GRACE_SECONDS = 30
+IST = ZoneInfo("Asia/Kolkata")
 _ready = False
 _ready_lock = threading.Lock()
 _score_lock = threading.Lock()
@@ -230,6 +233,17 @@ def set_auth_cookies(response, token: str, fingerprint: str):
             max_age=30 * 24 * 3600,
             path="/",
         )
+    device_secret = getattr(g, "device_secret", None)
+    if device_secret:
+        response.set_cookie(
+            "device_secret",
+            device_secret,
+            httponly=True,
+            samesite="Lax",
+            secure=cookie_secure(),
+            max_age=config.JWT_HOURS * 3600,
+            path="/",
+        )
     return response
 
 
@@ -270,12 +284,54 @@ def risk_label(score) -> str:
     return "Safe"
 
 
+def format_ist(value: str | None) -> str:
+    if not value:
+        return "—"
+    try:
+        parsed = _parse_iso(value)
+    except (TypeError, ValueError):
+        return str(value)
+    return parsed.astimezone(IST).strftime("%H:%M:%S") + " IST"
+
+
+def _in_grace(session: dict) -> bool:
+    raw = session.get("grace_until")
+    if not raw:
+        return False
+    try:
+        return _parse_iso(raw) >= now_utc()
+    except (TypeError, ValueError):
+        return False
+
+
+def _is_poll() -> bool:
+    return request.headers.get("X-Aegis-Poll", "") == "1"
+
+
+def device_cookie_is_foreign(session: dict) -> bool:
+    """A browser replay of access_token without this login's device cookie.
+
+    API clients authenticate with Authorization and are not judged by the
+    cookie. A browser that only copied access_token has no bearer header
+    and no matching device_secret, so it is another device.
+    """
+    baseline = session.get("baseline_device") or ""
+    if not baseline:
+        return False
+    if request.headers.get("Authorization", "").lower().startswith("bearer "):
+        return False
+    presented = request.cookies.get("device_secret") or ""
+    if not request.cookies.get("access_token"):
+        return False
+    return presented != baseline
+
+
 def request_is_foreign(session: dict) -> bool:
     ip_match = client_ip() == (session.get("baseline_ip") or "")
     fp = request_fingerprint()
     baseline_fp = session.get("baseline_fp") or ""
     fp_mismatch = bool(fp) and fp != baseline_fp
-    return (not ip_match) or fp_mismatch
+    return (not ip_match) or fp_mismatch or device_cookie_is_foreign(session)
 
 
 def owner_alert_view(session: dict) -> dict | None:
@@ -305,6 +361,7 @@ def present_event(row: dict) -> dict:
     return {
         "id": row.get("id"),
         "created_at": row.get("created_at"),
+        "time_ist": format_ist(row.get("created_at")),
         "username": row.get("username") or "",
         "endpoint": row.get("endpoint") or "—",
         "ip": row.get("ip") or "—",
@@ -496,10 +553,20 @@ def assess_session(session: dict) -> risk_engine.ScoreResult:
     else:
         fp_match = fp == baseline_fp
 
-    since = (now_utc() - timedelta(seconds=risk_engine.RATE_WINDOW_SECONDS)).isoformat()
-    local_recent = database.recent_telemetry_count(session["id"], since) + 1
-    shared_recent = shared_state.observe_rate(session["jti"])
-    recent = max(local_recent, shared_recent)
+    foreign = (ip != (session.get("baseline_ip") or "")) or (fp_match is False) or device_cookie_is_foreign(session)
+    # The dashboard and admin console poll themselves. Those requests, and a
+    # short grace after OTP, must not look like a scrape. A different device
+    # is never quiet.
+    quiet = (not foreign) and (_is_poll() or _in_grace(session))
+    if quiet:
+        gap = 2.0
+        burst_run = 0
+        recent = 1
+    else:
+        since = (now_utc() - timedelta(seconds=risk_engine.RATE_WINDOW_SECONDS)).isoformat()
+        local_recent = database.recent_telemetry_count(session["id"], since) + (0 if is_first else 1)
+        shared_recent = 0 if is_first else shared_state.observe_rate(session["jti"])
+        recent = max(local_recent, shared_recent, 1)
     result = risk_engine.score_request(
         ip_match=ip == (session.get("baseline_ip") or ""),
         ua_match=ua == (session.get("baseline_ua") or ""),
@@ -509,16 +576,19 @@ def assess_session(session: dict) -> risk_engine.ScoreResult:
         recent_count=recent,
         is_first=is_first,
     )
+    if device_cookie_is_foreign(session) and fp_match is not False and "device_changed" not in result.reasons:
+        result.reasons.append("device_changed")
+        result.penalty_items.append({"code": "device_changed", "points": risk_engine.PENALTY_FP})
+        result.penalties += risk_engine.PENALTY_FP
+        result.score = int(min(100, result.score + risk_engine.PENALTY_FP))
+        result.decision = risk_engine.decision_for(result.score)
 
     decision = result.decision
-    foreign = (ip != (session.get("baseline_ip") or "")) or (fp_match is False)
     prior_hijacks = int(session.get("hijack_count") or 0)
     verified = int(session.get("hijack_verified") or 0)
     attacker_block = False
     force_revoke = False
     if foreign and (prior_hijacks >= 1 or verified):
-        force_revoke = True
-    elif (not foreign) and verified and decision != "ALLOW":
         force_revoke = True
     elif (not foreign) and decision == "REVOKE":
         force_revoke = True
@@ -550,6 +620,8 @@ def assess_session(session: dict) -> risk_engine.ScoreResult:
         otp_code = f"{secrets.randbelow(900000) + 100000}"
         otp_expires = (now_utc() + timedelta(minutes=5)).isoformat()
         otp_attempts = 0
+    elif quiet:
+        event = "poll" if _is_poll() else "grace"
     elif decision == "ALLOW" and not session.get("owner_alert"):
         otp_code = None
         otp_expires = None
@@ -595,7 +667,7 @@ def assess_session(session: dict) -> risk_engine.ScoreResult:
             "reasons": reasons,
             "message": (
                 f"Someone tried to use your session from another device "
-                f"({ip}, {_short_agent(ua)}, {seen_at[11:19]} UTC)."
+                f"({ip}, {_short_agent(ua)}, {format_ist(seen_at)})."
             ),
         }
         database.set_hijack_state(
@@ -713,6 +785,7 @@ def inject_globals():
         "reason_text": risk_engine.REASON_TEXT,
         "policy": risk_engine.public_info(),
         "risk_label": risk_label,
+        "format_ist": format_ist,
     }
 
 
@@ -799,6 +872,13 @@ def _open_session(user: dict, payload):
         ua=ua,
         fp=fp,
     )
+    device_secret = secrets.token_urlsafe(24)
+    database.execute(
+        "UPDATE sessions SET baseline_device = ? WHERE id = ?",
+        (device_secret, session["id"]),
+    )
+    session = database.get_session_by_id(session["id"]) or session
+    g.device_secret = device_secret
     shared_state.save_session(session)
     token = issue_token(session)
     destination = safe_next(payload.get("next"), session["role"])
@@ -1073,6 +1153,7 @@ def _verify_owner_alert(session: dict):
         ip=client_ip(),
         ua=normalize_ua(request.headers.get("User-Agent")),
         fp=request_fingerprint() or session.get("baseline_fp") or "",
+        grace_until=(now_utc() + timedelta(seconds=GRACE_SECONDS)).isoformat(),
     )
     fresh = database.get_session_by_id(session["id"]) or session
     retired = dict(fresh)
@@ -1153,6 +1234,7 @@ def demo_hijack():
     if prior >= 1 or verified:
         if "forced_relogin" not in reasons:
             reasons.append("forced_relogin")
+        result.reasons = reasons
         database.apply_score(
             session_id=session["id"],
             seen_at=seen,
@@ -1221,7 +1303,7 @@ def demo_hijack():
         "reasons": reasons,
         "message": (
             f"Someone tried to use your session from another device "
-            f"({fake_ip}, {_short_agent(fake_ua)}, {seen[11:19]} UTC)."
+            f"({fake_ip}, {_short_agent(fake_ua)}, {format_ist(seen)})."
         ),
     }
     database.set_hijack_state(
